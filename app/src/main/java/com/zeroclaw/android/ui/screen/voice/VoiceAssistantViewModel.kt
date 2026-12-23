@@ -48,6 +48,9 @@ import com.zeroclaw.android.service.VoicePackageImportSelectionRequest
 import com.zeroclaw.android.service.VoicePerformanceMode
 import com.zeroclaw.android.service.MissingVoiceWakeupDetector
 import com.zeroclaw.android.service.MissingVoiceWakeupServiceController
+import com.zeroclaw.android.service.askuser.AskUserCoordinator
+import com.zeroclaw.android.service.askuser.AskUserSurface
+import com.zeroclaw.android.service.askuser.PendingUserQuestion
 import com.zeroclaw.android.service.VoiceWakeupForegroundStartDecision
 import com.zeroclaw.android.service.VoiceWakeupForegroundStartGuard
 import com.zeroclaw.android.service.VoiceWakeupDetector
@@ -67,6 +70,8 @@ import kotlinx.coroutines.CoroutineStart
 import kotlinx.coroutines.async
 import kotlinx.coroutines.channels.Channel
 import kotlinx.coroutines.coroutineScope
+import kotlinx.coroutines.currentCoroutineContext
+import kotlinx.coroutines.ensureActive
 import kotlinx.coroutines.flow.MutableSharedFlow
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.SharingStarted
@@ -74,6 +79,7 @@ import kotlinx.coroutines.flow.StateFlow
 import kotlinx.coroutines.flow.asSharedFlow
 import kotlinx.coroutines.flow.asStateFlow
 import kotlinx.coroutines.flow.combine
+import kotlinx.coroutines.flow.map
 import kotlinx.coroutines.flow.onCompletion
 import kotlinx.coroutines.flow.update
 import kotlinx.coroutines.flow.stateIn
@@ -93,6 +99,7 @@ class VoiceAssistantViewModel private constructor(
     localSpeechSynthesizerProvider: () -> LocalSpeechSynthesizer,
     activateSpeechOnInit: Boolean,
     activateWakeupOnInit: Boolean,
+    private val canInteract: () -> Boolean = { true },
 ) : ViewModel() {
     constructor(
         voiceCatalogRepository: LocalVoiceCatalogRepository,
@@ -131,7 +138,8 @@ class VoiceAssistantViewModel private constructor(
         get() = localSpeechSynthesizerHolder.value
     private val voiceWakeupDetector: VoiceWakeupDetector
         get() = voiceWakeupDetectorHolder.value
-    private val popupVisible = MutableStateFlow(false)
+    private val _assistantVisible = MutableStateFlow(false)
+    val assistantVisible = _assistantVisible.asStateFlow()
     private val sessionState = MutableStateFlow(VoiceAssistantSessionState.MissingVoice)
     private val wakeupRequested = MutableStateFlow(false)
     private val wakeupDetectorStatus = MutableStateFlow(VoiceWakeupDetectorStatus.Unavailable)
@@ -140,7 +148,9 @@ class VoiceAssistantViewModel private constructor(
             LocalSpeechEngineStatus.Unavailable(SPEECH_RECOGNITION_NOT_STARTED_MESSAGE),
         )
     private val transcriptState = MutableStateFlow(VoiceAssistantTranscriptState())
+    private val micLevel = MutableStateFlow(0f)
     private var recognitionJob: Job? = null
+    private var micLevelJob: Job? = null
     private var recognitionTurnId = 0L
     private var activeConversationJob: Job? = null
     private var voicePrewarmJob: Job? = null
@@ -217,7 +227,7 @@ class VoiceAssistantViewModel private constructor(
 
     private val baseUiState =
         combine(
-            popupVisible,
+            assistantVisible,
             sessionState,
             wakeupReadiness,
             voiceSelectionState,
@@ -225,11 +235,10 @@ class VoiceAssistantViewModel private constructor(
         ) { visible, session, wakeup, voiceSelection, speechStatus ->
             val selectedVoice = voiceSelection.selectedVoice
             VoiceAssistantUiState(
-                popupVisible = visible,
+                assistantVisible = visible,
                 sessionState =
                     when {
-                        selectedVoice == null &&
-                            session != VoiceAssistantSessionState.Processing ->
+                        selectedVoice == null && session == VoiceAssistantSessionState.Idle ->
                             VoiceAssistantSessionState.MissingVoice
                         selectedVoice != null && session == VoiceAssistantSessionState.MissingVoice ->
                             VoiceAssistantSessionState.Idle
@@ -243,7 +252,7 @@ class VoiceAssistantViewModel private constructor(
                 speechRecognitionStatusMessage =
                     speechStatus
                         .assistantStatusMessage()
-                        .takeIf { selectedVoice != null && speechStatus != LocalSpeechEngineStatus.Ready },
+                        .takeIf { speechStatus != LocalSpeechEngineStatus.Ready },
             )
         }
 
@@ -251,11 +260,13 @@ class VoiceAssistantViewModel private constructor(
         combine(
             baseUiState,
             transcriptState,
-        ) { baseState, transcript ->
+            micLevel,
+        ) { baseState, transcript, level ->
             baseState.copy(
                 partialTranscript = transcript.partialTranscript,
                 lastTranscript = transcript.lastTranscript,
                 statusMessage = transcript.statusMessage,
+                soundLevel = level,
             )
         }.stateIn(
             scope = viewModelScope,
@@ -263,33 +274,79 @@ class VoiceAssistantViewModel private constructor(
             initialValue = VoiceAssistantUiState(),
         )
 
-    fun openPopup() {
+    /** Interactive question from the agent awaiting an answer on the assistant screen. */
+    val pendingQuestion: StateFlow<PendingUserQuestion?> =
+        AskUserCoordinator.pending
+            .map { pending -> pending?.takeIf { it.surface == AskUserSurface.VOICE } }
+            .stateIn(
+                scope = viewModelScope,
+                started = SharingStarted.WhileSubscribed(5_000),
+                initialValue = null,
+            )
+
+    /** Answers the pending voice question by choosing one of its options. */
+    fun submitQuestionOption(
+        questionId: String,
+        optionIndex: Int,
+    ) {
+        if (!canInteract()) return
+        val question = AskUserCoordinator.pending.value ?: return
+        if (question.options.getOrNull(optionIndex) == null) return
+        AskUserCoordinator.submitOption(questionId, optionIndex)
+    }
+
+    /** Answers the pending voice question with free-form text. */
+    fun submitQuestionCustom(
+        questionId: String,
+        text: String,
+    ) {
+        if (text.isBlank() || !canInteract()) return
+        AskUserCoordinator.submitCustom(questionId, text)
+    }
+
+    /** Skips the pending voice question. */
+    fun skipQuestion(questionId: String) {
+        if (canInteract()) AskUserCoordinator.skip(questionId)
+    }
+
+    fun openAssistant() {
+        // A second Assist intent or recreation must not reset a live turn.
+        if (_assistantVisible.value) return
+        if (_previewState.value is VoicePreviewState.Speaking) stopPreview()
         activateLocalSpeechCapabilities()
         activateWakeupStatus()
+        transcriptState.value = VoiceAssistantTranscriptState()
         val trace =
             activeVoiceTrace
-                ?: VoiceTurnTrace.start("popup").also { activeVoiceTrace = it }
-        trace.markOnce("popup_opened")
-        popupVisible.value = true
-        sessionState.value =
-            if (voiceCatalogRepository.selectedVoice() == null) {
-                VoiceAssistantSessionState.MissingVoice
-            } else {
-                VoiceAssistantSessionState.Idle
-            }
+                ?: VoiceTurnTrace.start("assistant").also { activeVoiceTrace = it }
+        trace.markOnce("assistant_opened")
+        _assistantVisible.value = true
+        sessionState.value = voiceAwareIdleState()
         prewarmSelectedVoice(trace)
     }
 
-    fun closePopup() {
+    fun closeAssistant() {
         val trace = activeVoiceTrace
-        popupVisible.value = false
+        _assistantVisible.value = false
+        pendingContactCall = null
         stopListening()
         cancelActiveConversation()
         stopLocalSpeechSynthesizerIfInitialized()
         voicePrewarmJob?.cancel()
         sessionState.value = VoiceAssistantSessionState.Idle
-        trace?.complete("popup_closed")
+        transcriptState.value = VoiceAssistantTranscriptState()
+        trace?.complete("assistant_closed")
         clearVoiceTrace(trace)
+    }
+
+    /** Don't let the previous spoken answer play into a freshly verified command. */
+    fun onWakeCapture() {
+        if (_previewState.value is VoicePreviewState.Speaking) stopPreview()
+        if (sessionState.value == VoiceAssistantSessionState.Speaking ||
+            (sessionState.value == VoiceAssistantSessionState.Processing && activeConversationKind != ActiveConversationKind.Command)
+        ) {
+            cancelAssistantTurn()
+        }
     }
 
     fun clearVoiceDiagnostics() {
@@ -344,6 +401,23 @@ class VoiceAssistantViewModel private constructor(
         }
     }
 
+    private fun startMicLevelUpdates() {
+        micLevelJob?.cancel()
+        micLevel.value = 0f
+        micLevelJob =
+            viewModelScope.launch {
+                localSpeechRecognizer.soundLevel.collect { level ->
+                    micLevel.value = level.coerceIn(0f, 1f)
+                }
+            }
+    }
+
+    private fun stopMicLevelUpdates() {
+        micLevelJob?.cancel()
+        micLevelJob = null
+        micLevel.value = 0f
+    }
+
     private fun stopLocalSpeechSynthesizerIfInitialized() {
         if (localSpeechSynthesizerHolder.isInitialized()) {
             localSpeechSynthesizer.stop()
@@ -357,6 +431,7 @@ class VoiceAssistantViewModel private constructor(
     }
 
     fun startListening() {
+        if (!canInteract()) return
         if (recognitionJob?.isActive == true ||
             sessionState.value == VoiceAssistantSessionState.Listening
         ) {
@@ -364,20 +439,12 @@ class VoiceAssistantViewModel private constructor(
         }
         val trace =
             activeVoiceTrace
-                ?: VoiceTurnTrace.start("popup").also {
+                ?: VoiceTurnTrace.start("assistant").also {
                     activeVoiceTrace = it
-                    it.markOnce("popup_opened", "implicit=true")
+                    it.markOnce("assistant_opened", "implicit=true")
                 }
         trace.mark("mic_tapped", "session=${sessionState.value}")
-        if (voiceCatalogRepository.selectedVoice() == null) {
-            sessionState.value = VoiceAssistantSessionState.MissingVoice
-            trace.complete("missing_voice")
-            clearVoiceTrace(trace)
-            transcriptState.update {
-                it.copy(statusMessage = "Download or import an English voice before listening.")
-            }
-            return
-        }
+        // Android dictation can still return a text answer without a playback voice.
         activateLocalSpeechCapabilities()
         prewarmSelectedVoice(trace)
         val speechStatus = localSpeechRecognizer.status.value
@@ -398,21 +465,20 @@ class VoiceAssistantViewModel private constructor(
         pauseWakeupForForegroundVoiceTurn(trace)
         cancelActiveConversation()
         trace.mark("active_tts_stop_requested")
-        localSpeechSynthesizer.stop()
+        stopLocalSpeechSynthesizerIfInitialized()
         recognitionJob?.cancel()
         trace.mark("previous_recognizer_stop_requested")
         localSpeechRecognizer.stop()
         val turnId = nextRecognitionTurnId()
         sessionState.value = VoiceAssistantSessionState.Listening
-        transcriptState.value =
-            VoiceAssistantTranscriptState(
-                lastTranscript = transcriptState.value.lastTranscript,
-            )
+        transcriptState.value = VoiceAssistantTranscriptState()
+        startMicLevelUpdates()
         recognitionJob =
             viewModelScope.launch {
                 localSpeechRecognizer
                     .listen(trace)
                     .onCompletion {
+                        stopMicLevelUpdates()
                         if (
                             turnId == recognitionTurnId &&
                             sessionState.value == VoiceAssistantSessionState.Listening
@@ -427,20 +493,21 @@ class VoiceAssistantViewModel private constructor(
 
     fun submitTextPrompt(prompt: String) {
         val transcript = prompt.trim()
-        if (transcript.isBlank()) return
+        if (transcript.isBlank() || !canInteract()) return
 
         val trace =
             activeVoiceTrace
                 ?: VoiceTurnTrace.start("typed").also {
                     activeVoiceTrace = it
-                    it.markOnce("popup_opened", "implicit=true")
+                    it.markOnce("assistant_opened", "implicit=true")
                 }
         trace.mark("typed_prompt_submitted", "length=${transcript.length}")
-        popupVisible.value = true
+        _assistantVisible.value = true
 
         invalidateRecognitionTurn()
         recognitionJob?.cancel()
         recognitionJob = null
+        stopMicLevelUpdates()
         stopLocalSpeechRecognizerIfInitialized()
         cancelActiveConversation()
         stopLocalSpeechSynthesizerIfInitialized()
@@ -456,6 +523,11 @@ class VoiceAssistantViewModel private constructor(
         stopListening(resumeWakeup = true)
     }
 
+    /** Never leave a manually opened Android dictation session running behind another app. */
+    fun stopManualDictation() {
+        if (sessionState.value == VoiceAssistantSessionState.Listening) stopListening()
+    }
+
     private fun stopListening(resumeWakeup: Boolean) {
         val trace = activeVoiceTrace
         val wasListening =
@@ -466,7 +538,8 @@ class VoiceAssistantViewModel private constructor(
         invalidateRecognitionTurn()
         recognitionJob?.cancel()
         recognitionJob = null
-        stopLocalSpeechRecognizerIfInitialized()
+        stopMicLevelUpdates()
+        if (wasListening) stopLocalSpeechRecognizerIfInitialized()
         sessionState.value =
             if (voiceCatalogRepository.selectedVoice() == null) {
                 VoiceAssistantSessionState.MissingVoice
@@ -504,24 +577,19 @@ class VoiceAssistantViewModel private constructor(
 
     fun cancelAssistantTurn() {
         val hadActiveConversation = activeConversationJob?.isActive == true
+        val wasSpeaking = sessionState.value == VoiceAssistantSessionState.Speaking
         cancelActiveConversation()
         stopLocalSpeechSynthesizerIfInitialized()
         if (!hadActiveConversation) {
             return
         }
-        sessionState.value =
-            if (voiceCatalogRepository.selectedVoice() == null) {
-                VoiceAssistantSessionState.MissingVoice
-            } else {
-                VoiceAssistantSessionState.Idle
+        sessionState.value = voiceAwareIdleState()
+        // "Stop speaking" should leave the response available to read.
+        if (!wasSpeaking) {
+            transcriptState.update {
+                it.copy(partialTranscript = "", statusMessage = VOICE_REQUEST_CANCELLED_MESSAGE)
             }
-        transcriptState.update {
-            it.copy(
-                partialTranscript = "",
-                statusMessage = "Voice request cancelled.",
-            )
         }
-        appendActionCard(message = "Voice request cancelled.", canCancel = false)
         val trace = activeVoiceTrace
         resumeWakeupAfterForegroundVoiceTurn(trace)
         trace?.complete("assistant_turn_cancelled")
@@ -551,7 +619,7 @@ class VoiceAssistantViewModel private constructor(
         command: VoiceAssistantCommand,
         failureMessage: String? = null,
     ) {
-        popupVisible.value = true
+        _assistantVisible.value = true
         sessionState.value =
             if (voiceCatalogRepository.selectedVoice() == null) {
                 VoiceAssistantSessionState.MissingVoice
@@ -579,13 +647,8 @@ class VoiceAssistantViewModel private constructor(
         if (message.isEmpty()) {
             return
         }
-        popupVisible.value = true
-        sessionState.value =
-            if (voiceCatalogRepository.selectedVoice() == null) {
-                VoiceAssistantSessionState.MissingVoice
-            } else {
-                VoiceAssistantSessionState.Processing
-            }
+        _assistantVisible.value = true
+        sessionState.value = VoiceAssistantSessionState.Processing
         transcriptState.update {
             it.copy(
                 partialTranscript = "",
@@ -649,14 +712,16 @@ class VoiceAssistantViewModel private constructor(
                 try {
                     val result =
                         launchCommand(command) { message ->
-                            commandLaunchProgress(command, message)
+                            if (activeConversationJob === commandJob) commandLaunchProgress(command, message)
                         }
+                    currentCoroutineContext().ensureActive()
                     handleCommandLaunchResult(
                         command = command,
                         result = result,
                         onSuccessWithoutFinalMessage = onSuccessWithoutFinalMessage,
                     )
                 } catch (error: CancellationException) {
+                    if (!_assistantVisible.value || activeConversationJob !== commandJob) throw error
                     handleCommandLaunchResult(
                         command = command,
                         result =
@@ -695,9 +760,8 @@ class VoiceAssistantViewModel private constructor(
             return
         }
 
-        viewModelScope.launch(Dispatchers.IO) {
-            resolveContactCall(pending.transcript, pending.contactName)
-        }
+        pendingContactCall = null
+        startContactCallFastPath(pending.transcript, pending.contactName, activeVoiceTrace)
     }
 
     fun downloadVoice(voiceId: String) {
@@ -732,10 +796,16 @@ class VoiceAssistantViewModel private constructor(
     fun selectVoice(voiceId: String) {
         if (voiceCatalogRepository.selectVoice(voiceId)) {
             sessionState.value = VoiceAssistantSessionState.Idle
-            if (popupVisible.value) {
+            if (_assistantVisible.value) {
                 prewarmSelectedVoice(activeVoiceTrace)
             }
         }
+    }
+
+    internal fun selectTextOnly() {
+        if (_previewState.value is VoicePreviewState.Speaking) stopPreview()
+        voicePrewarmJob?.cancel()
+        voiceCatalogRepository.selectTextOnly()
     }
 
     fun previewVoice(voiceId: String) {
@@ -897,7 +967,7 @@ class VoiceAssistantViewModel private constructor(
     ) {
         if (!requested) {
             wakeupServicePausedForVoiceTurn = false
-            if (wakeupServiceStarted) {
+            if (wakeupServiceStarted || updateUserMessage) {
                 voiceWakeupServiceController.stopWakeup()
                 wakeupServiceStarted = false
                 micSessionCoordinator.noteWakeupStopped()
@@ -926,6 +996,7 @@ class VoiceAssistantViewModel private constructor(
                 VoiceWakeupForegroundStartGuard.evaluate(
                     status = detectorStatus,
                     hasRecordAudioPermission = voiceWakeupServiceController.hasRecordAudioPermission(),
+                    notificationsAllowed = voiceWakeupServiceController.canShowNotifications(),
                 )
         ) {
             VoiceWakeupForegroundStartDecision.Ready -> {
@@ -946,6 +1017,7 @@ class VoiceAssistantViewModel private constructor(
                     is VoiceWakeupServiceCommandResult.Failed -> {
                         wakeupServiceStarted = false
                         micSessionCoordinator.noteWakeupStopped()
+                        voiceWakeupDetector.reportStartFailure(result.message)
                         if (updateUserMessage) {
                             updateWakeupStatusMessage("Wake-up preference saved. ${result.message}")
                         }
@@ -953,6 +1025,7 @@ class VoiceAssistantViewModel private constructor(
                 }
             }
             is VoiceWakeupForegroundStartDecision.Blocked -> {
+                voiceWakeupDetector.reportStartFailure(decision.message)
                 if (wakeupServiceStarted) {
                     voiceWakeupServiceController.stopWakeup()
                     wakeupServiceStarted = false
@@ -966,6 +1039,7 @@ class VoiceAssistantViewModel private constructor(
     }
 
     private fun pauseWakeupForForegroundVoiceTurn(trace: VoiceTurnTrace? = null) {
+        if (localSpeechRecognizer.coordinatesWakeMicrophone) return
         val result =
             micSessionCoordinator.beginPopupDictation(
                 wakeupRequested = wakeupRequested.value,
@@ -994,6 +1068,7 @@ class VoiceAssistantViewModel private constructor(
             VoiceWakeupForegroundStartGuard.evaluate(
                 status = wakeupDetectorStatus.value,
                 hasRecordAudioPermission = voiceWakeupServiceController.hasRecordAudioPermission(),
+                notificationsAllowed = voiceWakeupServiceController.canShowNotifications(),
             )
         return when (decision) {
             VoiceWakeupForegroundStartDecision.Ready ->
@@ -1040,6 +1115,7 @@ class VoiceAssistantViewModel private constructor(
             voiceWakeupPreferences: VoiceWakeupPreferences = InMemoryVoiceWakeupPreferences(),
             voiceWakeupDetectorProvider: () -> VoiceWakeupDetector = { MissingVoiceWakeupDetector() },
             voiceWakeupServiceController: VoiceWakeupServiceController = MissingVoiceWakeupServiceController,
+            canInteract: () -> Boolean = { true },
         ): ViewModelProvider.Factory =
             object : ViewModelProvider.Factory {
                 override fun <T : ViewModel> create(modelClass: Class<T>): T {
@@ -1059,6 +1135,7 @@ class VoiceAssistantViewModel private constructor(
                             localSpeechSynthesizerProvider = localSpeechSynthesizerProvider,
                             activateSpeechOnInit = false,
                             activateWakeupOnInit = false,
+                            canInteract = canInteract,
                         ) as T
                     }
                     throw IllegalArgumentException("Unknown ViewModel class: ${modelClass.name}")
@@ -1100,6 +1177,10 @@ class VoiceAssistantViewModel private constructor(
                 }
             }
             is SpeechRecognitionEvent.FinalTranscript -> {
+                if (!canInteract()) {
+                    stopListening()
+                    return
+                }
                 invalidateRecognitionTurn()
                 recognitionJob = null
                 stopLocalSpeechRecognizerIfInitialized()
@@ -1192,13 +1273,8 @@ class VoiceAssistantViewModel private constructor(
     ) {
         cancelActiveConversation()
         trace?.mark("fast_path_command", command.fastPathKind())
-        popupVisible.value = true
-        sessionState.value =
-            if (voiceCatalogRepository.selectedVoice() == null) {
-                VoiceAssistantSessionState.MissingVoice
-            } else {
-                VoiceAssistantSessionState.Processing
-            }
+        _assistantVisible.value = true
+        sessionState.value = VoiceAssistantSessionState.Processing
         transcriptState.value =
             VoiceAssistantTranscriptState(
                 lastTranscript = command.text,
@@ -1226,22 +1302,21 @@ class VoiceAssistantViewModel private constructor(
     ) {
         cancelActiveConversation()
         trace?.mark("fast_path_contact_call")
-        popupVisible.value = true
-        sessionState.value =
-            if (voiceCatalogRepository.selectedVoice() == null) {
-                VoiceAssistantSessionState.MissingVoice
-            } else {
-                VoiceAssistantSessionState.Processing
-            }
+        _assistantVisible.value = true
+        sessionState.value = VoiceAssistantSessionState.Processing
         transcriptState.value =
             VoiceAssistantTranscriptState(
                 lastTranscript = transcript,
                 statusMessage = "Looking up $contactName.",
             )
         appendActionCard(message = "Looking up $contactName.", canCancel = false)
-        viewModelScope.launch(Dispatchers.IO) {
+        // The lookup dispatches its database read to IO. Keep its continuation on main
+        // and cancel it with the turn if the user leaves before the contact is found.
+        val lookup = viewModelScope.launch(start = CoroutineStart.LAZY) {
             resolveContactCall(transcript, contactName, trace)
         }
+        activeConversationJob = lookup
+        lookup.start()
     }
 
     private fun startFastPathSpokenResponse(
@@ -1251,10 +1326,9 @@ class VoiceAssistantViewModel private constructor(
     ) {
         cancelActiveConversation()
         trace?.mark("fast_path_spoken_response")
-        popupVisible.value = true
-        var responseJob: Job? = null
-        responseJob =
-            viewModelScope.launch {
+        _assistantVisible.value = true
+        val responseJob =
+            viewModelScope.launch(start = CoroutineStart.LAZY) {
                 try {
                     sessionState.value = VoiceAssistantSessionState.Processing
                     transcriptState.value =
@@ -1263,6 +1337,7 @@ class VoiceAssistantViewModel private constructor(
                             statusMessage = response,
                         )
                     val statusMessage = speakVoiceResponse(response, trace = trace)
+                    currentCoroutineContext().ensureActive()
                     lastSpokenResponse = response
                     transcriptState.value =
                         VoiceAssistantTranscriptState(
@@ -1275,12 +1350,13 @@ class VoiceAssistantViewModel private constructor(
                     trace?.complete("fast_path_spoken_response")
                     clearVoiceTrace(trace)
                 } finally {
-                    if (activeConversationJob === responseJob) {
+                    if (activeConversationJob === coroutineContext[Job]) {
                         activeConversationJob = null
                     }
                 }
             }
         activeConversationJob = responseJob
+        responseJob.start()
     }
 
     private fun startVoiceConversation(
@@ -1288,25 +1364,34 @@ class VoiceAssistantViewModel private constructor(
         trace: VoiceTurnTrace?,
     ) {
         cancelActiveConversation()
-        var conversationJob: Job? = null
-        conversationJob =
-            viewModelScope.launch {
+        val conversationJob =
+            viewModelScope.launch(start = CoroutineStart.LAZY) {
                 try {
                     handleVoiceConversation(transcript, trace)
                 } finally {
-                    if (activeConversationJob === conversationJob) {
+                    if (activeConversationJob === coroutineContext[Job]) {
                         activeConversationJob = null
+                        activeConversationKind = ActiveConversationKind.None
+                        sessionState.value = voiceAwareIdleState()
+                        resumeWakeupAfterForegroundVoiceTurn(trace)
+                        clearVoiceTrace(trace)
                     }
                 }
             }
         activeConversationJob = conversationJob
+        activeConversationKind = ActiveConversationKind.Conversation
+        conversationJob.start()
     }
 
     private fun cancelActiveConversation() {
-        voiceAssistantConversation.cancel()
-        activeConversationJob?.cancel(CancellationException("Voice request cancelled."))
+        val previous = activeConversationJob
+        val wasConversation = activeConversationKind == ActiveConversationKind.Conversation
         activeConversationJob = null
         activeConversationKind = ActiveConversationKind.None
+        previous?.cancel(CancellationException(VOICE_REQUEST_CANCELLED_MESSAGE))
+        // The app, Android Assist and a service window share a conversation bridge.
+        // Disposing an idle host must not cancel work belonging to another one.
+        if (wasConversation) voiceAssistantConversation.cancel()
     }
 
     private suspend fun handleCommandLaunchResult(
@@ -1322,7 +1407,7 @@ class VoiceAssistantViewModel private constructor(
         val finalMessage = result.finalMessage?.trim().orEmpty()
         if (finalMessage.isBlank()) {
             if (result.success) {
-                popupVisible.value = false
+                _assistantVisible.value = false
                 sessionState.value = voiceAwareIdleState()
                 transcriptState.update {
                     it.copy(
@@ -1343,7 +1428,7 @@ class VoiceAssistantViewModel private constructor(
             return
         }
 
-        popupVisible.value = true
+        _assistantVisible.value = true
         transcriptState.update {
             it.copy(
                 partialTranscript = "",
@@ -1390,6 +1475,7 @@ class VoiceAssistantViewModel private constructor(
                 is SpeechSynthesisResult.Failed ->
                     "$finalMessage Local speech playback failed: ${speechResult.message}"
             }
+        currentCoroutineContext().ensureActive()
         transcriptState.update {
             it.copy(
                 partialTranscript = "",
@@ -1425,11 +1511,7 @@ class VoiceAssistantViewModel private constructor(
 
         trace?.mark("voice_processing_started")
         sessionState.value = VoiceAssistantSessionState.Processing
-        transcriptState.value =
-            VoiceAssistantTranscriptState(
-                lastTranscript = transcript,
-                statusMessage = "ZeroClaw is handling your voice request.",
-            )
+        transcriptState.value = VoiceAssistantTranscriptState(lastTranscript = transcript)
         coroutineScope {
             val selectedVoice = voiceCatalogRepository.selectedVoice()
             val sentenceQueue =
@@ -1445,41 +1527,34 @@ class VoiceAssistantViewModel private constructor(
                     startStreamedSpeech(this, selectedVoice, sentenceQueue, trace)
                 }
             try {
+                val result = voiceAssistantConversation.submitTranscript(
+                    transcript = transcript,
+                    onNextSpokenSentence = { sentence ->
+                        trace?.markOnce("ui_first_complete_spoken_sentence")
+                        sentenceQueue?.trySend(sentence)
+                    },
+                    trace = trace ?: VoiceTurnTrace.noop(),
+                )
+                currentCoroutineContext().ensureActive()
+                sentenceQueue?.close()
                 val statusMessage =
-                    when (
-                        val result =
-                            voiceAssistantConversation.submitTranscript(
-                                transcript = transcript,
-                                onNextSpokenSentence = { sentence ->
-                                    trace?.markOnce("ui_first_complete_spoken_sentence")
-                                    sentenceQueue?.trySend(sentence)
-                                },
-                                trace = trace ?: VoiceTurnTrace.noop(),
-                            )
-                    ) {
+                    when (result) {
                         VoiceAssistantConversationResult.IgnoredBlank -> {
                             trace?.complete("ignored_blank")
-                            "No speech was recognized.".also { message ->
-                                appendErrorCard(message, canRetry = false)
-                            }
+                            "No speech was recognized."
                         }
                         is VoiceAssistantConversationResult.Failed -> {
-                            sentenceQueue?.close()
                             streamedSpeech?.result?.cancel()
                             trace?.complete("conversation_failed")
-                            result.message.also { message ->
-                                appendErrorCard(message, canRetry = true)
-                            }
+                            result.message
                         }
                         is VoiceAssistantConversationResult.Success -> {
-                            sentenceQueue?.close()
                             val spokenStatus =
                                 speakVoiceResponse(result.spokenResponse, streamedSpeech, trace)
+                            currentCoroutineContext().ensureActive()
                             lastSpokenResponse = result.spokenResponse
                             trace?.complete("success")
-                            spokenStatus.also { message ->
-                                appendTextAnswerCard(message)
-                            }
+                            spokenStatus
                         }
                     }
 
@@ -1491,26 +1566,10 @@ class VoiceAssistantViewModel private constructor(
             } catch (error: CancellationException) {
                 sentenceQueue?.close()
                 streamedSpeech?.result?.cancel()
-                stopLocalSpeechSynthesizerIfInitialized()
-                if (popupVisible.value) {
-                    transcriptState.value =
-                        VoiceAssistantTranscriptState(
-                            lastTranscript = transcript,
-                            statusMessage = "Voice request cancelled.",
-                        )
-                }
-                appendActionCard(message = "Voice request cancelled.", canCancel = false)
+                // Close, Stop and a new request each own their UI state. A late cancellation
+                // from this coroutine must not overwrite the next turn or stop its audio.
                 trace?.complete("cancelled")
                 throw error
-            } finally {
-                sessionState.value =
-                    if (voiceCatalogRepository.selectedVoice() == null) {
-                        VoiceAssistantSessionState.MissingVoice
-                    } else {
-                        VoiceAssistantSessionState.Idle
-                    }
-                resumeWakeupAfterForegroundVoiceTurn(trace)
-                clearVoiceTrace(trace)
             }
         }
     }
@@ -1532,11 +1591,15 @@ class VoiceAssistantViewModel private constructor(
             result =
                 scope.async {
                     val spokenText = StringBuilder()
-                    sessionState.value = VoiceAssistantSessionState.Speaking
                     for (sentence in sentenceQueue) {
                         val spokenSentence = sentence.trim()
                         if (spokenSentence.isBlank()) {
                             continue
+                        }
+                        // A queue waiting for its first sentence is still thinking.
+                        sessionState.value = VoiceAssistantSessionState.Speaking
+                        transcriptState.update { current ->
+                            current.copy(statusMessage = "$spokenText $spokenSentence".trim())
                         }
                         trace?.markOnce("first_tts_speak_started", "voice=${voice.id}")
                         when (
@@ -1569,6 +1632,9 @@ class VoiceAssistantViewModel private constructor(
                                 )
                             }
                         }
+                        // The next sentence may take time to arrive from the assistant.
+                        currentCoroutineContext().ensureActive()
+                        sessionState.value = VoiceAssistantSessionState.Processing
                     }
                     StreamedSpeechResult(
                         spokenText = spokenText.toString(),
@@ -1587,14 +1653,13 @@ class VoiceAssistantViewModel private constructor(
             return response
         }
 
+        val streamedSpeechResult = streamedSpeech?.result?.await()
         transcriptState.update {
             it.copy(
                 partialTranscript = "",
                 statusMessage = response,
             )
         }
-        sessionState.value = VoiceAssistantSessionState.Speaking
-        val streamedSpeechResult = streamedSpeech?.result?.await()
         if (streamedSpeechResult?.result == SpeechSynthesisResult.Cancelled) {
             return "Speech playback was cancelled."
         }
@@ -1610,6 +1675,7 @@ class VoiceAssistantViewModel private constructor(
             }
         }
 
+        sessionState.value = VoiceAssistantSessionState.Speaking
         trace?.markOnce("first_tts_speak_started", "voice=${selectedVoice.id}")
         return when (
             val result =
@@ -1672,11 +1738,12 @@ class VoiceAssistantViewModel private constructor(
     }
 
     override fun onCleared() {
+        val playing = sessionState.value == VoiceAssistantSessionState.Speaking
         stopListening(resumeWakeup = false)
         cancelActiveConversation()
-        stopLocalSpeechSynthesizerIfInitialized()
+        if (playing) stopLocalSpeechSynthesizerIfInitialized()
         voicePrewarmJob?.cancel()
-        stopVoicePreviewIfInitialized()
+        if (_previewState.value is VoicePreviewState.Speaking) stopVoicePreviewIfInitialized()
         super.onCleared()
     }
 
@@ -1685,7 +1752,9 @@ class VoiceAssistantViewModel private constructor(
         contactName: String,
         trace: VoiceTurnTrace? = null,
     ) {
-        when (val result = voiceContactLookup.findPhoneDialUri(contactName)) {
+        val result = voiceContactLookup.findPhoneDialUri(contactName)
+        currentCoroutineContext().ensureActive()
+        when (result) {
             is VoiceContactLookupResult.Found -> {
                 pendingContactCall = null
                 trace?.mark("fast_path_contact_resolved")
@@ -1823,6 +1892,7 @@ private data class StreamedSpeechResult(
 private enum class ActiveConversationKind {
     None,
     Command,
+    Conversation,
 }
 
 private const val WAKEUP_UNAVAILABLE_MESSAGE =

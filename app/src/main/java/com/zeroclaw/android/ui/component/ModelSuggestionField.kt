@@ -6,8 +6,11 @@
 
 package com.zeroclaw.android.ui.component
 
+import androidx.compose.foundation.layout.Row
+import androidx.compose.foundation.layout.Spacer
 import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.size
+import androidx.compose.foundation.layout.width
 import androidx.compose.foundation.text.KeyboardOptions
 import androidx.compose.material3.CircularProgressIndicator
 import androidx.compose.material3.DropdownMenuItem
@@ -23,9 +26,11 @@ import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
 import androidx.compose.runtime.setValue
+import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.semantics.contentDescription
 import androidx.compose.ui.semantics.semantics
+import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
 import com.zeroclaw.android.util.LocalPowerSaveMode
 
@@ -34,6 +39,12 @@ private const val SPINNER_SIZE_DP = 20
 
 /** Stroke width of the loading spinner. */
 private const val SPINNER_STROKE_DP = 2
+
+/** Size of the model logo shown beside suggestions and in the field. */
+private val ModelIconSize = 24.dp
+
+/** Spacing between a model logo and its name. */
+private val ModelIconNameSpacing = 12.dp
 
 /**
  * Editable text field with dropdown suggestions for model name entry.
@@ -46,6 +57,7 @@ private const val SPINNER_STROKE_DP = 2
  * @param onValueChanged Callback invoked when text changes or a suggestion is selected.
  * @param suggestions Static fallback model suggestions from the provider registry.
  * @param modifier Modifier applied to the root layout.
+ * @param providerId Selected provider ID used to pick a logo when a model name is unknown.
  * @param label Text label for the field.
  * @param liveSuggestions Model names fetched live from the provider API.
  * @param isLoadingLive Whether live model data is currently being fetched.
@@ -58,6 +70,7 @@ fun ModelSuggestionField(
     onValueChanged: (String) -> Unit,
     suggestions: List<String>,
     modifier: Modifier = Modifier,
+    providerId: String = "",
     label: String = "Model",
     liveSuggestions: List<String> = emptyList(),
     isLoadingLive: Boolean = false,
@@ -96,6 +109,18 @@ fun ModelSuggestionField(
                 expanded = true
             },
             label = { Text(label) },
+            leadingIcon =
+                if (value.isNotBlank() || providerId.isNotBlank()) {
+                    {
+                        ModelIcon(
+                            model = value,
+                            providerId = providerId,
+                            size = 22.dp,
+                        )
+                    }
+                } else {
+                    null
+                },
             trailingIcon = {
                 if (isLoadingLive) {
                     if (LocalPowerSaveMode.current) {
@@ -137,7 +162,21 @@ fun ModelSuggestionField(
             ) {
                 filteredSuggestions.forEach { model ->
                     DropdownMenuItem(
-                        text = { Text(model) },
+                        text = {
+                            Row(verticalAlignment = Alignment.CenterVertically) {
+                                ModelIcon(
+                                    model = model,
+                                    providerId = providerId,
+                                    size = ModelIconSize,
+                                )
+                                Spacer(modifier = Modifier.width(ModelIconNameSpacing))
+                                Text(
+                                    text = model,
+                                    maxLines = 1,
+                                    overflow = TextOverflow.Ellipsis,
+                                )
+                            }
+                        },
                         onClick = {
                             onValueChanged(model)
                             expanded = false

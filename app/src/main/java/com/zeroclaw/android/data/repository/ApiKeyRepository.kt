@@ -9,6 +9,7 @@ package com.zeroclaw.android.data.repository
 import android.util.Log
 import com.zeroclaw.android.data.OAuthRefreshException
 import com.zeroclaw.android.data.OAuthTokenRefresher
+import com.zeroclaw.android.data.ProviderRegistry
 import com.zeroclaw.android.data.StorageHealth
 import com.zeroclaw.android.model.ApiKey
 import com.zeroclaw.android.model.KeyStatus
@@ -17,6 +18,7 @@ import com.zeroclaw.android.model.isOAuthToken
 import kotlinx.coroutines.flow.Flow
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.StateFlow
+import kotlinx.coroutines.flow.first
 
 /**
  * Repository interface for API key CRUD operations.
@@ -106,7 +108,11 @@ interface ApiKeyRepository {
     ): Int
 
     /**
-     * Retrieves the first key matching the given provider.
+     * Retrieves the key the daemon should use for the given provider.
+     *
+     * When multiple keys are stored for the same provider, the active key
+     * ([ApiKey.isActive]) is returned. If no key is flagged active (legacy
+     * data), the most recently created matching key is used.
      *
      * Resolves aliases via [ProviderRegistry][com.zeroclaw.android.data.ProviderRegistry]
      * so that e.g. "grok" finds a key stored under "xai".
@@ -114,7 +120,48 @@ interface ApiKeyRepository {
      * @param provider Provider ID or alias to search for.
      * @return The matching [ApiKey] or null if none exists.
      */
-    suspend fun getByProvider(provider: String): ApiKey?
+    suspend fun getByProvider(provider: String): ApiKey? {
+        val matches = getAllByProvider(provider)
+        return matches.firstOrNull { it.isActive } ?: matches.firstOrNull()
+    }
+
+    /**
+     * Retrieves every key stored for the given provider.
+     *
+     * Resolves aliases via [ProviderRegistry][com.zeroclaw.android.data.ProviderRegistry].
+     * The returned list is ordered the same way as [keys].
+     *
+     * The default implementation filters [keys], so implementations only
+     * need to override it when they can answer more efficiently.
+     *
+     * @param provider Provider ID or alias to search for.
+     * @return All matching keys, or an empty list if none exist.
+     */
+    suspend fun getAllByProvider(provider: String): List<ApiKey> =
+        keys.first().filter { it.matchesProvider(provider) }
+
+    /**
+     * Marks [id] as the active key for [provider], deactivating any other
+     * active key belonging to the same provider.
+     *
+     * The target key is activated before its siblings are deactivated so
+     * implementations that auto-activate the first key for a provider never
+     * leave the provider without an active credential.
+     *
+     * @param provider Provider ID or alias the key belongs to.
+     * @param id Identifier of the key to activate.
+     */
+    suspend fun setActiveKey(
+        provider: String,
+        id: String,
+    ) {
+        val providerKeys = getAllByProvider(provider)
+        val target = providerKeys.find { it.id == id } ?: return
+        if (!target.isActive) save(target.copy(isActive = true))
+        providerKeys
+            .filter { it.id != id && it.isActive }
+            .forEach { save(it.copy(isActive = false)) }
+    }
 
     /**
      * Updates the [KeyStatus] of a stored key.
@@ -176,4 +223,33 @@ interface ApiKeyRepository {
     companion object {
         private const val TAG = "ApiKeyRepository"
     }
+}
+
+/**
+ * Resolves [provider] to its canonical registry ID.
+ *
+ * Unknown providers fall back to a lowercased version of the input so that
+ * custom endpoints still match case-insensitively.
+ *
+ * @param provider Provider ID or alias.
+ * @return Canonical provider identifier.
+ */
+internal fun canonicalProviderId(provider: String): String =
+    ProviderRegistry.findById(provider)?.id ?: provider.lowercase()
+
+/**
+ * Returns whether this key belongs to [provider], resolving aliases.
+ *
+ * @param provider Provider ID or alias to compare against.
+ * @return True when the key's canonical provider matches [provider].
+ */
+internal fun ApiKey.matchesProvider(provider: String): Boolean {
+    val resolved = ProviderRegistry.findById(provider)
+    val targetIds =
+        resolved
+            ?.aliases
+            .orEmpty()
+            .map { it.lowercase() }
+            .toSet() + canonicalProviderId(provider)
+    return canonicalProviderId(this.provider) in targetIds
 }

@@ -31,7 +31,6 @@ import com.zeroclaw.android.service.VoiceWakeupDetector
 import com.zeroclaw.android.service.VoiceWakeupDetectorStatus
 import com.zeroclaw.android.service.VoiceWakeupServiceCommandResult
 import com.zeroclaw.android.service.VoiceWakeupServiceController
-import com.zeroclaw.android.service.VoiceWakeupStartResult
 import com.zeroclaw.android.service.VoicePerformanceMode
 import com.zeroclaw.android.service.uiagent.UiAgentGoal
 import java.io.File
@@ -77,6 +76,164 @@ class VoiceAssistantViewModelTest {
     }
 
     @Test
+    fun `floating assistant disposing an unused panel leaves the other host conversation running`() =
+        runTest {
+            val conversation = BlockingVoiceAssistantConversation()
+            val owner = VoiceAssistantViewModel(
+                voiceCatalogRepository = LocalVoiceCatalogRepository(),
+                voiceAssistantConversation = conversation,
+            )
+            val panel = VoiceAssistantViewModel(
+                voiceCatalogRepository = LocalVoiceCatalogRepository(),
+                voiceAssistantConversation = conversation,
+            )
+            try {
+                owner.openAssistant()
+                owner.submitTextPrompt("summarize the notes")
+                conversation.started.await()
+                clearViewModel(panel)
+                assertEquals(0, conversation.cancelCalls)
+                owner.closeAssistant()
+                assertEquals(1, conversation.cancelCalls)
+            } finally {
+                clearViewModel(owner)
+            }
+        }
+
+    @Test
+    fun `floating assistant opens without starting dictation and repeats preserve listening`() =
+        runTest {
+            val recognizer = BlockingLocalSpeechRecognizer()
+            val viewModel = VoiceAssistantViewModel(
+                voiceCatalogRepository = LocalVoiceCatalogRepository(),
+                localSpeechRecognizer = recognizer,
+            )
+            try {
+                viewModel.openAssistant()
+                val ready = viewModel.uiState.first { it.assistantVisible }
+                assertTrue(ready.canListen)
+                assertEquals(0, recognizer.listenCalls)
+
+                viewModel.startListening()
+                recognizer.started.await()
+                viewModel.openAssistant()
+                testScheduler.runCurrent()
+                assertEquals(VoiceAssistantSessionState.Listening, viewModel.uiState.value.sessionState)
+                assertEquals(1, recognizer.listenCalls)
+                viewModel.stopManualDictation()
+                testScheduler.runCurrent()
+                assertEquals(VoiceAssistantSessionState.MissingVoice, viewModel.uiState.value.sessionState)
+                assertTrue(viewModel.assistantVisible.value)
+                viewModel.closeAssistant()
+                assertFalse(viewModel.assistantVisible.value)
+            } finally {
+                clearViewModel(viewModel)
+            }
+        }
+
+    @Test
+    fun `floating assistant stays in thinking phase until a response is ready`() =
+        runTest {
+            val conversation = BlockingVoiceAssistantConversation()
+            val viewModel = VoiceAssistantViewModel(
+                voiceCatalogRepository = installedVoiceRepository(),
+                voiceAssistantConversation = conversation,
+                localSpeechSynthesizer = RecordingLocalSpeechSynthesizer(),
+            )
+            try {
+                viewModel.openAssistant()
+                viewModel.submitTextPrompt("summarize the notes")
+                conversation.started.await()
+                testScheduler.runCurrent()
+                val waiting = viewModel.uiState.first { it.assistantVisible }
+                assertEquals(VoiceAssistantSessionState.Processing, waiting.sessionState)
+                assertEquals("summarize the notes", waiting.lastTranscript)
+                assertEquals(null, waiting.statusMessage)
+                viewModel.closeAssistant()
+                testScheduler.runCurrent()
+                viewModel.openAssistant()
+                testScheduler.runCurrent()
+                assertEquals("", viewModel.uiState.value.lastTranscript)
+                assertEquals(null, viewModel.uiState.value.statusMessage)
+            } finally {
+                clearViewModel(viewModel)
+            }
+        }
+
+    @Test
+    fun `floating assistant stops speaking on a new wake and leaves the reply readable`() =
+        runTest {
+            val speaking = CompletableDeferred<Unit>()
+            val stopped = CompletableDeferred<Unit>()
+            val speech = object : LocalSpeechSynthesizer {
+                override val status = MutableStateFlow(LocalSpeechEngineStatus.Ready)
+                override suspend fun speak(text: String, voice: VoiceModel): SpeechSynthesisResult {
+                    speaking.complete(Unit)
+                    return try {
+                        CompletableDeferred<SpeechSynthesisResult>().await()
+                    } finally {
+                        stopped.complete(Unit)
+                    }
+                }
+
+                override fun stop() = Unit
+            }
+            val viewModel = VoiceAssistantViewModel(
+                voiceCatalogRepository = installedVoiceRepository(),
+                voiceAssistantConversation = RecordingVoiceAssistantConversation(),
+                localSpeechSynthesizer = speech,
+            )
+            try {
+                viewModel.openAssistant()
+                viewModel.submitTextPrompt("summarize the notes")
+                speaking.await()
+                val reading = viewModel.uiState.first { it.sessionState == VoiceAssistantSessionState.Speaking }
+                assertEquals("Done.", reading.statusMessage)
+                viewModel.onWakeCapture()
+                testScheduler.runCurrent()
+                assertTrue(stopped.isCompleted)
+                val stoppedState = viewModel.uiState.value
+                assertEquals(VoiceAssistantSessionState.Idle, stoppedState.sessionState)
+                assertEquals("Done.", stoppedState.statusMessage)
+                assertTrue(stoppedState.assistantVisible)
+            } finally {
+                clearViewModel(viewModel)
+            }
+        }
+
+    @Test
+    fun `floating assistant close cancels a pending contact lookup`() =
+        runTest {
+            val started = CompletableDeferred<Unit>()
+            val cancelled = CompletableDeferred<Unit>()
+            val lookup = object : VoiceContactLookup {
+                override suspend fun findPhoneDialUri(contactName: String): VoiceContactLookupResult {
+                    started.complete(Unit)
+                    return try {
+                        CompletableDeferred<VoiceContactLookupResult>().await()
+                    } finally {
+                        cancelled.complete(Unit)
+                    }
+                }
+            }
+            val viewModel = VoiceAssistantViewModel(
+                voiceCatalogRepository = LocalVoiceCatalogRepository(),
+                voiceContactLookup = lookup,
+            )
+            try {
+                viewModel.openAssistant()
+                viewModel.submitTextPrompt("call Jordan")
+                started.await()
+                viewModel.closeAssistant()
+                testScheduler.runCurrent()
+                assertTrue(cancelled.isCompleted)
+                assertFalse(viewModel.assistantVisible.value)
+            } finally {
+                clearViewModel(viewModel)
+            }
+        }
+
+    @Test
     fun `startListening captures local final transcript`() =
         runTest {
             val repository = installedVoiceRepository()
@@ -105,7 +262,7 @@ class VoiceAssistantViewModelTest {
                     viewModel.uiState.first { it.statusMessage == "Done. I summarized your notes." }
                 }
 
-            viewModel.openPopup()
+            viewModel.openAssistant()
             viewModel.startListening()
 
             val state = stateDeferred.await()
@@ -139,7 +296,7 @@ class VoiceAssistantViewModelTest {
                     viewModel.uiState.first { it.statusMessage == "Done. I summarized your notes." }
                 }
 
-            viewModel.openPopup()
+            viewModel.openAssistant()
             viewModel.submitTextPrompt("  summarize notes  ")
 
             val state = stateDeferred.await()
@@ -186,7 +343,7 @@ class VoiceAssistantViewModelTest {
                     localSpeechRecognizer = recognizer,
                 )
             try {
-                viewModel.openPopup()
+                viewModel.openAssistant()
                 viewModel.startListening()
                 recognizer.started.await()
 
@@ -194,6 +351,41 @@ class VoiceAssistantViewModelTest {
 
                 assertEquals(1, recognizer.listenCalls)
                 assertEquals(1, recognizer.stopCalls)
+            } finally {
+                clearViewModel(viewModel)
+            }
+        }
+
+    @Test
+    fun `startListening exposes live sound level while listening and resets on stop`() =
+        runTest {
+            val recognizer = BlockingLocalSpeechRecognizer()
+            val viewModel =
+                VoiceAssistantViewModel(
+                    voiceCatalogRepository = installedVoiceRepository(),
+                    localSpeechRecognizer = recognizer,
+                )
+            try {
+                viewModel.openAssistant()
+                viewModel.startListening()
+                recognizer.started.await()
+
+                recognizer.soundLevel.value = 0.72f
+
+                val listeningState =
+                    viewModel.uiState.first {
+                        it.sessionState == VoiceAssistantSessionState.Listening &&
+                            it.soundLevel == 0.72f
+                    }
+                assertEquals(0.72f, listeningState.soundLevel)
+
+                viewModel.stopListening()
+
+                val stoppedState =
+                    viewModel.uiState.first {
+                        it.sessionState == VoiceAssistantSessionState.Idle && it.soundLevel == 0f
+                    }
+                assertEquals(0f, stoppedState.soundLevel)
             } finally {
                 clearViewModel(viewModel)
             }
@@ -222,7 +414,7 @@ class VoiceAssistantViewModelTest {
                 )
 
             viewModel.setWakeupEnabled(true)
-            viewModel.openPopup()
+            viewModel.openAssistant()
             viewModel.startListening()
 
             viewModel.uiState.first { it.statusMessage == "Done." }
@@ -232,7 +424,7 @@ class VoiceAssistantViewModelTest {
         }
 
     @Test
-    fun `openPopup prewarms selected voice without speaking`() =
+    fun `openAssistant prewarms selected voice without speaking`() =
         runTest {
             val synthesizer = RecordingLocalSpeechSynthesizer()
             val viewModel =
@@ -241,14 +433,14 @@ class VoiceAssistantViewModelTest {
                     localSpeechSynthesizer = synthesizer,
                 )
 
-            viewModel.openPopup()
+            viewModel.openAssistant()
 
             assertEquals(listOf("en-calm-guide"), synthesizer.preparedVoiceIds)
             assertEquals(emptyList<String>(), synthesizer.spokenTexts)
         }
 
     @Test
-    fun `openPopup skips expensive imported voice prewarm`() =
+    fun `openAssistant skips expensive imported voice prewarm`() =
         runTest {
             val repository =
                 LocalVoiceCatalogRepository().apply {
@@ -274,7 +466,7 @@ class VoiceAssistantViewModelTest {
                     localSpeechSynthesizer = synthesizer,
                 )
 
-            viewModel.openPopup()
+            viewModel.openAssistant()
 
             assertEquals(emptyList<String>(), synthesizer.preparedVoiceIds)
             assertEquals(emptyList<String>(), synthesizer.spokenTexts)
@@ -304,10 +496,11 @@ class VoiceAssistantViewModelTest {
                     }
                 }
 
-            viewModel.openPopup()
+            viewModel.openAssistant()
             viewModel.startListening()
 
             assertEquals(listOf("First answer.", "Second answer."), synthesizer.spokenTexts)
+            assertEquals(VoiceAssistantSessionState.Processing, viewModel.uiState.value.sessionState)
 
             conversation.finish.complete(Unit)
             val state = stateDeferred.await()
@@ -318,7 +511,7 @@ class VoiceAssistantViewModelTest {
         }
 
     @Test
-    fun `closePopup cancels an in-flight voice conversation`() =
+    fun `closeAssistant cancels an in-flight voice conversation`() =
         runTest {
             val repository = installedVoiceRepository()
             val recognizer =
@@ -335,7 +528,7 @@ class VoiceAssistantViewModelTest {
                     localSpeechSynthesizer = synthesizer,
                 )
             try {
-                viewModel.openPopup()
+                viewModel.openAssistant()
                 viewModel.startListening()
                 conversation.started.await()
                 viewModel.uiState.first {
@@ -344,13 +537,13 @@ class VoiceAssistantViewModelTest {
                 }
                 val cancelCallsBeforeClose = conversation.cancelCalls
 
-                viewModel.closePopup()
+                viewModel.closeAssistant()
                 testScheduler.advanceUntilIdle()
 
                 val state = viewModel.uiState.value
                 assertTrue(conversation.cancelCalls > cancelCallsBeforeClose)
                 assertTrue(synthesizer.stopCalls >= 1)
-                assertFalse(state.popupVisible)
+                assertFalse(state.assistantVisible)
                 assertEquals(VoiceAssistantSessionState.Idle, state.sessionState)
             } finally {
                 clearViewModel(viewModel)
@@ -375,7 +568,7 @@ class VoiceAssistantViewModelTest {
                         ),
                 )
 
-            viewModel.openPopup()
+            viewModel.openAssistant()
             viewModel.startListening()
 
             val state =
@@ -409,7 +602,7 @@ class VoiceAssistantViewModelTest {
                     viewModel.voiceCommands.first()
                 }
 
-            viewModel.openPopup()
+            viewModel.openAssistant()
             viewModel.startListening()
 
             val state =
@@ -441,14 +634,14 @@ class VoiceAssistantViewModelTest {
                     localSpeechSynthesizer = synthesizer,
                 )
 
-            viewModel.openPopup()
+            viewModel.openAssistant()
             viewModel.startListening()
 
             val state =
                 viewModel.uiState.first {
                     it.statusMessage == "Opening YouTube."
                 }
-            assertTrue(state.popupVisible)
+            assertTrue(state.assistantVisible)
             assertEquals(VoiceAssistantSessionState.Processing, state.sessionState)
             assertEquals(0, recognizer.listenCalls)
             assertEquals(emptyList<String>(), conversation.transcripts)
@@ -468,7 +661,7 @@ class VoiceAssistantViewModelTest {
                     localSpeechSynthesizer = synthesizer,
                 )
 
-            viewModel.openPopup()
+            viewModel.openAssistant()
             synthesizer.prepareStarted.await()
             viewModel.startListening()
             recognizer.started.await()
@@ -477,7 +670,7 @@ class VoiceAssistantViewModelTest {
                 viewModel.uiState.first {
                     it.statusMessage == "Opening YouTube."
                 }
-            assertTrue(state.popupVisible)
+            assertTrue(state.assistantVisible)
             assertEquals(VoiceAssistantSessionState.Processing, state.sessionState)
             assertTrue(synthesizer.prepareCancelled.isCompleted)
             assertTrue(recognizer.stopCalls >= 1)
@@ -505,7 +698,7 @@ class VoiceAssistantViewModelTest {
             val response =
                 "I can open apps, call contacts, set timers, control the phone, and answer short questions."
 
-            viewModel.openPopup()
+            viewModel.openAssistant()
             viewModel.startListening()
 
             val state =
@@ -536,7 +729,7 @@ class VoiceAssistantViewModelTest {
                     localSpeechRecognizer = recognizer,
                 )
 
-            viewModel.openPopup()
+            viewModel.openAssistant()
             viewModel.startListening()
 
             val state =
@@ -549,7 +742,7 @@ class VoiceAssistantViewModelTest {
         }
 
     @Test
-    fun `popup disables listening when offline speech recognition is missing`() =
+    fun `assistant disables listening when offline speech recognition is missing`() =
         runTest {
             val recognizer =
                 FakeLocalSpeechRecognizer(
@@ -562,7 +755,7 @@ class VoiceAssistantViewModelTest {
                     localSpeechRecognizer = recognizer,
                 )
 
-            viewModel.openPopup()
+            viewModel.openAssistant()
             viewModel.startListening()
 
             val state =
@@ -576,7 +769,7 @@ class VoiceAssistantViewModelTest {
         }
 
     @Test
-    fun `microphonePermissionDenied updates popup message`() =
+    fun `microphonePermissionDenied updates assistant message`() =
         runTest {
             val viewModel =
                 VoiceAssistantViewModel(
@@ -746,14 +939,14 @@ class VoiceAssistantViewModelTest {
         }
 
     @Test
-    fun `commandLaunchFailed keeps popup open and reports unavailable local timer app`() =
+    fun `commandLaunchFailed keeps assistant open and reports unavailable local timer app`() =
         runTest {
             val viewModel =
                 VoiceAssistantViewModel(
                     voiceCatalogRepository = installedVoiceRepository(),
                 )
 
-            viewModel.openPopup()
+            viewModel.openAssistant()
             viewModel.commandLaunchFailed(
                 VoiceAssistantCommand(
                     text = "set a timer for 5 minutes",
@@ -769,7 +962,7 @@ class VoiceAssistantViewModelTest {
                 viewModel.uiState.first {
                     it.statusMessage == "No local timer app is available on this device."
                 }
-            assertTrue(state.popupVisible)
+            assertTrue(state.assistantVisible)
             assertEquals("set a timer for 5 minutes", state.lastTranscript)
             assertEquals(VoiceAssistantSessionState.Idle, state.sessionState)
         }
@@ -782,7 +975,7 @@ class VoiceAssistantViewModelTest {
                     voiceCatalogRepository = installedVoiceRepository(),
                 )
 
-            viewModel.openPopup()
+            viewModel.openAssistant()
             viewModel.commandLaunchFailed(
                 VoiceAssistantCommand(
                     text = "remind me to take medicine at 7 pm",
@@ -798,7 +991,7 @@ class VoiceAssistantViewModelTest {
                 viewModel.uiState.first {
                     it.statusMessage == "No local calendar app is available on this device."
                 }
-            assertTrue(state.popupVisible)
+            assertTrue(state.assistantVisible)
             assertEquals("remind me to take medicine at 7 pm", state.lastTranscript)
             assertEquals(VoiceAssistantSessionState.Idle, state.sessionState)
         }
@@ -811,7 +1004,7 @@ class VoiceAssistantViewModelTest {
                     voiceCatalogRepository = installedVoiceRepository(),
                 )
 
-            viewModel.openPopup()
+            viewModel.openAssistant()
             viewModel.commandLaunchFailed(
                 VoiceAssistantCommand(
                     text = "go home",
@@ -823,7 +1016,7 @@ class VoiceAssistantViewModelTest {
                 viewModel.uiState.first {
                     it.statusMessage == "Unable to run the Android navigation action."
                 }
-            assertTrue(state.popupVisible)
+            assertTrue(state.assistantVisible)
             assertEquals("go home", state.lastTranscript)
             assertEquals(VoiceAssistantSessionState.Idle, state.sessionState)
         }
@@ -836,7 +1029,7 @@ class VoiceAssistantViewModelTest {
                     voiceCatalogRepository = installedVoiceRepository(),
                 )
 
-            viewModel.openPopup()
+            viewModel.openAssistant()
             viewModel.commandLaunchFailed(
                 VoiceAssistantCommand(
                     text = "message Alex saying hi",
@@ -852,7 +1045,7 @@ class VoiceAssistantViewModelTest {
                 viewModel.uiState.first {
                     it.statusMessage == "Unable to complete the phone messaging task right now."
                 }
-            assertTrue(state.popupVisible)
+            assertTrue(state.assistantVisible)
             assertEquals("message Alex saying hi", state.lastTranscript)
             assertEquals(VoiceAssistantSessionState.Idle, state.sessionState)
         }
@@ -865,7 +1058,7 @@ class VoiceAssistantViewModelTest {
                     voiceCatalogRepository = installedVoiceRepository(),
                 )
 
-            viewModel.openPopup()
+            viewModel.openAssistant()
             viewModel.commandLaunchFailed(
                 VoiceAssistantCommand(
                     text = "message Alex saying hi",
@@ -882,20 +1075,20 @@ class VoiceAssistantViewModelTest {
                 viewModel.uiState.first {
                     it.statusMessage == "Expected WhatsApp search results to stay visible."
                 }
-            assertTrue(state.popupVisible)
+            assertTrue(state.assistantVisible)
             assertEquals("message Alex saying hi", state.lastTranscript)
             assertEquals(VoiceAssistantSessionState.Idle, state.sessionState)
         }
 
     @Test
-    fun `commandLaunchProgress keeps popup open and surfaces runtime progress`() =
+    fun `commandLaunchProgress keeps assistant open and surfaces runtime progress`() =
         runTest {
             val viewModel =
                 VoiceAssistantViewModel(
                     voiceCatalogRepository = installedVoiceRepository(),
                 )
 
-            viewModel.openPopup()
+            viewModel.openAssistant()
             viewModel.commandLaunchProgress(
                 VoiceAssistantCommand(
                     text = "message Alex saying hi",
@@ -912,7 +1105,7 @@ class VoiceAssistantViewModelTest {
                 viewModel.uiState.first {
                     it.statusMessage == "Opened WhatsApp."
                 }
-            assertTrue(state.popupVisible)
+            assertTrue(state.assistantVisible)
             assertEquals("message Alex saying hi", state.lastTranscript)
             assertEquals(VoiceAssistantSessionState.Processing, state.sessionState)
         }
@@ -938,7 +1131,7 @@ class VoiceAssistantViewModelTest {
                         ),
             )
 
-            viewModel.openPopup()
+            viewModel.openAssistant()
             viewModel.runCommandLaunch(
                 command = command,
                 launchCommand = { _, onProgress ->
@@ -963,13 +1156,13 @@ class VoiceAssistantViewModelTest {
                     it.statusMessage == "Message sent." &&
                         it.sessionState == VoiceAssistantSessionState.Idle
                 }
-            assertTrue(finalState.popupVisible)
+            assertTrue(finalState.assistantVisible)
             assertEquals("message Alex saying hi on whatsapp", finalState.lastTranscript)
             assertEquals(listOf("Message sent."), synthesizer.spokenTexts)
         }
 
     @Test
-    fun `closePopup does not cancel active device control command launch`() =
+    fun `closeAssistant does not cancel active device control command launch`() =
         runTest {
             val synthesizer = RecordingLocalSpeechSynthesizer()
             val viewModel =
@@ -991,7 +1184,7 @@ class VoiceAssistantViewModelTest {
                         ),
                 )
 
-            viewModel.openPopup()
+            viewModel.openAssistant()
             viewModel.runCommandLaunch(
                 command = command,
                 launchCommand = { _, onProgress ->
@@ -1011,7 +1204,7 @@ class VoiceAssistantViewModelTest {
             )
             launchStarted.await()
 
-            viewModel.closePopup()
+            viewModel.closeAssistant()
             testScheduler.runCurrent()
 
             assertFalse(launchCancelled)
@@ -1022,7 +1215,7 @@ class VoiceAssistantViewModelTest {
                     it.statusMessage == "Message sent." &&
                         it.sessionState == VoiceAssistantSessionState.Idle
                 }
-            assertTrue(finalState.popupVisible)
+            assertTrue(finalState.assistantVisible)
             assertEquals(listOf("Message sent."), synthesizer.spokenTexts)
         }
 
@@ -1046,7 +1239,7 @@ class VoiceAssistantViewModelTest {
                         ),
                 )
 
-            viewModel.openPopup()
+            viewModel.openAssistant()
             viewModel.runCommandLaunch(
                 command = command,
                 launchCommand = { _, _ ->
@@ -1063,7 +1256,7 @@ class VoiceAssistantViewModelTest {
                     it.statusMessage == "WhatsApp search field was not visible." &&
                         it.sessionState == VoiceAssistantSessionState.Idle
                 }
-            assertTrue(state.popupVisible)
+            assertTrue(state.assistantVisible)
             assertEquals("message Alex saying hi on whatsapp", state.lastTranscript)
             assertEquals(listOf("WhatsApp search field was not visible."), synthesizer.spokenTexts)
         }
@@ -1089,7 +1282,7 @@ class VoiceAssistantViewModelTest {
                         ),
                 )
 
-            viewModel.openPopup()
+            viewModel.openAssistant()
             viewModel.runCommandLaunch(
                 command = command,
                 launchCommand = { _, _ ->
@@ -1184,6 +1377,7 @@ class VoiceAssistantViewModelTest {
         initialStatus: LocalSpeechEngineStatus = LocalSpeechEngineStatus.Ready,
     ) : LocalSpeechRecognizer {
         override val status = MutableStateFlow(initialStatus)
+        override val soundLevel = MutableStateFlow(0f)
         var listenCalls = 0
             private set
         var stopCalls = 0
@@ -1202,6 +1396,7 @@ class VoiceAssistantViewModelTest {
 
     private class BlockingLocalSpeechRecognizer : LocalSpeechRecognizer {
         override val status = MutableStateFlow(LocalSpeechEngineStatus.Ready)
+        override val soundLevel = MutableStateFlow(0f)
         val started = CompletableDeferred<Unit>()
         var listenCalls = 0
             private set
@@ -1343,12 +1538,9 @@ class VoiceAssistantViewModelTest {
         var startCalls = 0
             private set
 
-        override suspend fun startForegroundWakeup(): VoiceWakeupStartResult {
+        override suspend fun listen() {
             startCalls += 1
-            return VoiceWakeupStartResult.Started
         }
-
-        override suspend fun stopForegroundWakeup() = Unit
     }
 
     private class RecordingVoiceWakeupServiceController(

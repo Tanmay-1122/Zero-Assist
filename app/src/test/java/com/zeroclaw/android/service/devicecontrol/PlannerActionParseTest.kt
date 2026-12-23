@@ -1,88 +1,27 @@
 package com.zeroclaw.android.service.devicecontrol
 
-import kotlinx.serialization.Serializable
-import kotlinx.serialization.json.JsonObject
+import com.zeroclaw.android.service.DaemonServiceBridge
+import io.mockk.mockk
 import org.junit.jupiter.api.Assertions.assertEquals
 import org.junit.jupiter.api.Assertions.assertNotNull
 import org.junit.jupiter.api.Assertions.assertNull
 import org.junit.jupiter.api.Assertions.assertTrue
+import org.junit.jupiter.api.BeforeEach
 import org.junit.jupiter.api.DisplayName
 import org.junit.jupiter.api.Test
 
 @DisplayName("ModelBackedDeviceControlPlanner action parsing")
 class PlannerActionParseTest {
 
-    private val json = ModelBackedDeviceControlPlanner.PlannerJson.decisionJson
+    private lateinit var planner: ModelBackedDeviceControlPlanner
 
-    @Serializable
-    private data class PlannerResponse(
-        val action: JsonObject,
-        val reasoning: String = "",
-        val is_complete: Boolean = false,
-    )
-
-    private fun parseDecision(raw: String): PlannerDecision? {
-        val trimmed = raw.trim()
-        val stripped = trimmed
-            .replace(Regex("^```(?:json)?\\s*", RegexOption.MULTILINE), "")
-            .replace(Regex("^```\\s*$", RegexOption.MULTILINE), "")
-            .trim()
-        val start = stripped.indexOf('{')
-        val end = stripped.lastIndexOf('}')
-        if (start == -1 || end == -1 || start > end) return null
-        val jsonText = stripped.substring(start, end + 1)
-        return try {
-            val parsed = json.decodeFromString<PlannerResponse>(jsonText)
-            val type = parsed.action["type"]?.toString()?.trim('"') ?: return null
-            val action = mapAction(type, parsed.action) ?: return null
-            PlannerDecision(action = action, reasoning = parsed.reasoning, isComplete = parsed.is_complete)
-        } catch (e: Exception) {
-            null
-        }
+    @BeforeEach
+    fun setUp() {
+        planner = ModelBackedDeviceControlPlanner(mockk<DaemonServiceBridge>(relaxed = true))
     }
 
-    private fun mapAction(type: String, action: kotlinx.serialization.json.JsonObject): DeviceAction? = when (type) {
-        "click_text" -> action["text"]?.toString()?.trim('"')?.let { DeviceAction.ClickText(it) }
-        "click_index" -> action["index"]?.toString()?.trim('"')?.toIntOrNull()?.let { DeviceAction.ClickIndex(it) }
-        "click_at" -> {
-            val x = action["x"]?.toString()?.trim('"')?.toFloatOrNull()
-            val y = action["y"]?.toString()?.trim('"')?.toFloatOrNull()
-            if (x != null && y != null) DeviceAction.ClickAt(x, y) else null
-        }
-        "type_text" -> action["text"]?.toString()?.trim('"')?.let {
-            DeviceAction.TypeText(it, action["field_hint"]?.toString()?.trim('"'))
-        }
-        "press_enter" -> DeviceAction.PressEnter
-        "scroll" -> when (action["direction"]?.toString()?.trim('"')?.uppercase()) {
-            "UP" -> DeviceAction.Scroll(DeviceAction.Direction.UP)
-            "DOWN" -> DeviceAction.Scroll(DeviceAction.Direction.DOWN)
-            else -> DeviceAction.Scroll(DeviceAction.Direction.DOWN)
-        }
-        "swipe" -> {
-            val sx = action["startX"]?.toString()?.trim('"')?.toFloatOrNull()
-            val sy = action["startY"]?.toString()?.trim('"')?.toFloatOrNull()
-            val ex = action["endX"]?.toString()?.trim('"')?.toFloatOrNull()
-            val ey = action["endY"]?.toString()?.trim('"')?.toFloatOrNull()
-            if (sx != null && sy != null && ex != null && ey != null)
-                DeviceAction.Swipe(sx, sy, ex, ey)
-            else null
-        }
-        "back" -> DeviceAction.Back
-        "home" -> DeviceAction.Home
-        "recents" -> DeviceAction.Recents
-        "notifications" -> DeviceAction.Notifications
-        "open_app" -> {
-            val name = action["app_name"]?.toString()?.trim('"') ?: "unknown"
-            val pkg = action["package_name"]?.toString()?.trim('"')
-            DeviceAction.OpenApp(name, pkg)
-        }
-        "wait" -> DeviceAction.Wait(action["millis"]?.toString()?.trim('"')?.toLongOrNull() ?: 1_000)
-        "share_file" -> action["uri"]?.toString()?.trim('"')?.let {
-            DeviceAction.ShareFile(it, action["mime_type"]?.toString()?.trim('"'))
-        }
-        "done" -> DeviceAction.Done(action["message"]?.toString()?.trim('"') ?: "Done")
-        else -> null
-    }
+    private fun parseDecision(raw: String): PlannerDecision? =
+        planner.parseDecisionResponse(raw)
 
     // ─── Valid action parsing tests ───
 
@@ -168,14 +107,17 @@ class PlannerActionParseTest {
         val swipe = r.action as DeviceAction.Swipe
         assertEquals(100f, swipe.startX)
         assertEquals(400f, swipe.endY)
+        assertEquals(350L, swipe.durationMs)
     }
 
     @Test
-    @DisplayName("parse back action")
+    @DisplayName("parse back action and alias")
     fun `parse back`() {
         val r = parseDecision("""{"action":{"type":"back"},"reasoning":"go back","is_complete":false}""")
         assertNotNull(r)
         assertTrue(r!!.action is DeviceAction.Back)
+        val alias = parseDecision("""{"action":{"type":"press_back"},"reasoning":"go back","is_complete":false}""")
+        assertTrue(alias!!.action is DeviceAction.Back)
     }
 
     @Test
@@ -197,6 +139,19 @@ class PlannerActionParseTest {
     }
 
     @Test
+    @DisplayName("parse recents, notifications, and share_file actions")
+    fun `parse extended actions`() {
+        assertTrue(parseDecision("""{"action":{"type":"recents"}}""")!!.action is DeviceAction.Recents)
+        assertTrue(parseDecision("""{"action":{"type":"notifications"}}""")!!.action is DeviceAction.Notifications)
+        val share = parseDecision("""{"action":{"type":"share_file","uri":"content://test","mime_type":"text/plain","target_package":"com.app"}}""")
+        assertTrue(share!!.action is DeviceAction.ShareFile)
+        val shareAction = share.action as DeviceAction.ShareFile
+        assertEquals("content://test", shareAction.uri)
+        assertEquals("text/plain", shareAction.mimeType)
+        assertEquals("com.app", shareAction.targetPackage)
+    }
+
+    @Test
     @DisplayName("parse wait action")
     fun `parse wait`() {
         val r = parseDecision("""{"action":{"type":"wait","millis":2000},"reasoning":"wait","is_complete":false}""")
@@ -212,6 +167,18 @@ class PlannerActionParseTest {
         assertNotNull(r)
         assertTrue(r!!.action is DeviceAction.Done)
         assertEquals("Goal achieved", (r.action as DeviceAction.Done).message)
+    }
+
+    @Test
+    @DisplayName("parse follow_up_actions")
+    fun `parse follow ups`() {
+        val r = parseDecision(
+            """{"action":{"type":"click_text","text":"Search"},"reasoning":"focus","is_complete":false,"follow_up_actions":[{"type":"type_text","text":"cats"},{"type":"press_enter"}]}"""
+        )
+        assertNotNull(r)
+        assertEquals(2, r!!.followUpActions.size)
+        assertTrue(r.followUpActions[0] is DeviceAction.TypeText)
+        assertTrue(r.followUpActions[1] is DeviceAction.PressEnter)
     }
 
     // ─── Unknown/malformed action tests ───
@@ -315,11 +282,26 @@ class PlannerActionParseTest {
         )
 
         for ((typeName, jsonPayload) in testCases) {
+            assertTrue(
+                ModelBackedDeviceControlPlanner.SUPPORTED_ACTION_TYPES.contains(typeName),
+                "Action type '$typeName' missing from SUPPORTED_ACTION_TYPES",
+            )
             val result = parseDecision(
                 """{"action":$jsonPayload,"reasoning":"test","is_complete":false}"""
             )
             assertNotNull(result, "Action type '$typeName' failed to parse from: $jsonPayload")
             assertNotNull(result?.action, "Action type '$typeName' produced null action")
+        }
+    }
+
+    @Test
+    @DisplayName("prompt action reference lists every supported action")
+    fun `prompt documents all supported actions`() {
+        for (type in ModelBackedDeviceControlPlanner.SUPPORTED_ACTION_TYPES.split(",").map { it.trim() }) {
+            assertTrue(
+                DeviceControlPrompt.SYSTEM_PROMPT.contains("$type:"),
+                "DeviceControlPrompt.SYSTEM_PROMPT is missing action reference for '$type'",
+            )
         }
     }
 }

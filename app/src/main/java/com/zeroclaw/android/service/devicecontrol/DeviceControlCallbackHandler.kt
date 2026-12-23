@@ -41,8 +41,16 @@ class DeviceControlCallbackHandler(
             val planner = ModelBackedDeviceControlPlanner(daemonBridge)
             val executor = DeviceControlExecutor(context, planner, maxSteps = maxSteps)
 
-            val result = runBlocking(Dispatchers.IO) {
-                executor.execute(goal)
+            // Planner latency can exceed the phone's screen timeout. Keep the
+            // display awake for the whole session so window roots stay
+            // retrievable between steps.
+            val wakeLock = DeviceControlScreenWakeLock.acquire(context)
+            val result = try {
+                runBlocking(Dispatchers.IO) {
+                    executor.execute(goal)
+                }
+            } finally {
+                DeviceControlScreenWakeLock.release(wakeLock)
             }
 
             Log.i(TAG, "[$requestId] executeDeviceControl result=${result::class.simpleName}")
@@ -58,11 +66,10 @@ class DeviceControlCallbackHandler(
                     put("success", false)
                     put("error", result.message)
                     put("steps", result.steps)
-                    if (result.errorCode != null) {
-                        put("error_code", result.errorCode.name)
-                        put("retryable", result.retryable)
-                    }
-                    // Include diagnostics if available from app launch failures
+                    val code = result.errorCode ?: DeviceControlResult.ErrorCode.INTERNAL_ERROR
+                    put("error_code", code.name)
+                    put("retryable", result.retryable || code in RETRYABLE_CODES)
+                    // Include diagnostics when present on app-launch failures.
                     val diagnostics = extractDiagnostics(result)
                     if (diagnostics != null) {
                         put("diagnostics", diagnostics)
@@ -74,6 +81,7 @@ class DeviceControlCallbackHandler(
                     put("error", "Cancelled")
                     put("steps", result.steps)
                     put("error_code", DeviceControlResult.ErrorCode.CANCELLED.name)
+                    put("retryable", true)
                 }.toString()
             }
         } catch (e: CancellationException) {
@@ -92,9 +100,22 @@ class DeviceControlCallbackHandler(
     }
 
     private fun extractDiagnostics(result: DeviceControlResult.Failure): JSONObject? {
-        // Diagnostics are passed through the message for now; the outer agent
-        // can parse the structured error_code field to make decisions.
-        return null
+        val errorCode = result.errorCode ?: return null
+        if (errorCode != DeviceControlResult.ErrorCode.APP_NOT_FOUND &&
+            errorCode != DeviceControlResult.ErrorCode.APP_NOT_LAUNCHABLE &&
+            errorCode != DeviceControlResult.ErrorCode.APP_LAUNCH_FAILED &&
+            errorCode != DeviceControlResult.ErrorCode.APP_LAUNCH_FOREGROUND_MISMATCH
+        ) {
+            return null
+        }
+        return JSONObject().apply {
+            put("error_code", errorCode.name)
+            put("message", result.message)
+            result.cause?.let { cause ->
+                put("cause_type", cause::class.simpleName ?: "Throwable")
+                put("cause_message", cause.message ?: "")
+            }
+        }
     }
 
     private fun extractGoal(json: JSONObject): String =
@@ -111,14 +132,20 @@ class DeviceControlCallbackHandler(
             put("steps", 0)
             if (errorCode != null) {
                 put("error_code", errorCode.name)
-                put("retryable", errorCode == DeviceControlResult.ErrorCode.ACCESSIBILITY_DISABLED ||
-                    errorCode == DeviceControlResult.ErrorCode.NO_ACTIVE_WINDOW ||
-                    errorCode == DeviceControlResult.ErrorCode.APP_LAUNCH_FAILED)
+                put("retryable", errorCode in RETRYABLE_CODES)
             }
         }.toString()
 
     companion object {
         private const val TAG = "DeviceControlCB"
         private val GOAL_KEYS = listOf("goal", "instruction", "command", "task", "request", "query", "text")
+        private val RETRYABLE_CODES = setOf(
+            DeviceControlResult.ErrorCode.ACCESSIBILITY_DISABLED,
+            DeviceControlResult.ErrorCode.ACCESSIBILITY_NOT_CONNECTED,
+            DeviceControlResult.ErrorCode.NO_ACTIVE_WINDOW,
+            DeviceControlResult.ErrorCode.APP_LAUNCH_FAILED,
+            DeviceControlResult.ErrorCode.APP_LAUNCH_FOREGROUND_MISMATCH,
+            DeviceControlResult.ErrorCode.PLANNER_FAILED,
+        )
     }
 }

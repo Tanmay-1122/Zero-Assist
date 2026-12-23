@@ -97,8 +97,6 @@ internal class TestSettingsRepository : SettingsRepository {
 
     override suspend fun setGatewayAllowPublicBind(allowed: Boolean) = _settings.update { it.copy(gatewayAllowPublicBind = allowed) }
 
-    override suspend fun setGatewayWebDistDir(dir: String) = _settings.update { it.copy(gatewayWebDistDir = dir) }
-
     override suspend fun setGatewayPairedTokens(tokens: String) = _settings.update { it.copy(gatewayPairedTokens = tokens) }
 
     override suspend fun setGatewayPairRateLimit(limit: Int) = _settings.update { it.copy(gatewayPairRateLimit = limit) }
@@ -134,6 +132,9 @@ internal class TestSettingsRepository : SettingsRepository {
     override suspend fun setMemoryKeywordWeight(weight: Float) = _settings.update { it.copy(memoryKeywordWeight = weight) }
 
     override suspend fun setComposioEnabled(enabled: Boolean) = _settings.update { it.copy(composioEnabled = enabled) }
+
+    override suspend fun setComposioAccountConnected(connected: Boolean) =
+        _settings.update { it.copy(composioEnabled = connected, composioAccountSelected = connected) }
 
     override suspend fun setComposioApiKey(key: String) = _settings.update { it.copy(composioApiKey = key) }
 
@@ -312,6 +313,21 @@ internal class TestSettingsRepository : SettingsRepository {
     override suspend fun setTermuxPreApprovedPatterns(patterns: String) =
         _settings.update { it.copy(termuxPreApprovedPatterns = patterns) }
 
+    override suspend fun setProotBrowserEnabled(enabled: Boolean) =
+        _settings.update { it.copy(prootBrowserEnabled = enabled) }
+
+    override suspend fun setAccountSandboxEnabled(enabled: Boolean) =
+        _settings.update { it.copy(accountSandboxEnabled = enabled) }
+
+    override suspend fun setAccountSandboxAllowedDomains(domains: String) =
+        _settings.update { it.copy(accountSandboxAllowedDomains = domains) }
+
+    override suspend fun setAccountSandboxMaxActionsPerHour(max: Int) =
+        _settings.update { it.copy(accountSandboxMaxActionsPerHour = max) }
+
+    override suspend fun setLinuxDesktopEnabled(enabled: Boolean) =
+        _settings.update { it.copy(linuxDesktopEnabled = enabled) }
+
     override suspend fun setMcpEnabled(enabled: Boolean) =
         _settings.update { it.copy(mcpEnabled = enabled) }
 
@@ -320,4 +336,7 @@ internal class TestSettingsRepository : SettingsRepository {
 
     override suspend fun setMcpServersJson(json: String) =
         _settings.update { it.copy(mcpServersJson = json) }
+
+    override suspend fun setProactiveRoutinesEnabled(enabled: Boolean) =
+        _settings.update { it.copy(proactiveRoutinesEnabled = enabled) }
 }

@@ -18,7 +18,6 @@ import com.zeroclaw.android.model.DaemonStatus
 import com.zeroclaw.android.model.DiagnosticCategory
 import com.zeroclaw.android.model.DiagnosticCheck
 import com.zeroclaw.android.model.DoctorSummary
-import com.zeroclaw.android.model.HealthDetail
 import com.zeroclaw.android.model.Plugin
 import com.zeroclaw.android.model.PluginCategory
 import com.zeroclaw.android.model.ProcessedImage
@@ -44,12 +43,12 @@ internal fun fakeDashboardState(): DashboardState =
         serviceState = ServiceState.STOPPED,
         statusState = DaemonUiState.Idle,
         keyRejection = null,
-        healthDetail = null,
         costSummary = null,
         enabledAgentCount = 0,
         installedPluginCount = 0,
         daemonStatus = null,
         activityEvents = emptyList(),
+        liveActivities = emptyList(),
     )
 
 /**
@@ -69,13 +68,6 @@ internal fun fakeRunningDashboardState(): DashboardState =
                 ),
             ),
         keyRejection = null,
-        healthDetail =
-            HealthDetail(
-                daemonRunning = true,
-                pid = 12345,
-                uptimeSeconds = 3600,
-                components = emptyList(),
-            ),
         costSummary =
             CostSummary(
                 sessionCostUsd = 0.05,
@@ -102,6 +94,7 @@ internal fun fakeRunningDashboardState(): DashboardState =
                     message = "Daemon started",
                 ),
             ),
+        liveActivities = emptyList(),
     )
 
 /**

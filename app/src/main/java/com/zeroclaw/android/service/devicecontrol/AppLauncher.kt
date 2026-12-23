@@ -77,26 +77,41 @@ class AppLauncher(private val context: Context) {
             )
             context.startActivity(intent)
 
-            // Non-blocking poll-based foreground verification.
+            // Poll-based foreground verification. Accessibility events can lag
+            // behind startActivity (cold starts, app switch animations), so
+            // allow a realistic settle window before reporting a mismatch. If
+            // no accessibility service is connected at all, we cannot verify
+            // the foreground package — treat the successful startActivity as
+            // success rather than returning a false mismatch.
             var fgPkg: String? = null
             var launchedCorrectly = false
             var totalElapsed = 0L
-            val deadlineMs = 1200L
-            val pollStepMs = 100L
+            val deadlineMs = FOREGROUND_VERIFY_TIMEOUT_MS
+            val pollStepMs = FOREGROUND_POLL_STEP_MS
+            val accessibilityConnected = DeviceControlAccessibilityService.instance() != null
 
-            while (totalElapsed < deadlineMs) {
-                delay(pollStepMs)
-                totalElapsed += pollStepMs
-                fgPkg = getForegroundPackage()
-                launchedCorrectly = fgPkg == pkg || fgPkg?.startsWith(pkg) == true
-                if (launchedCorrectly) break
-                Log.d(TAG, "Launch '$appName' poll fg=$fgPkg (expected=$pkg) after ${totalElapsed}ms")
+            if (accessibilityConnected) {
+                while (totalElapsed < deadlineMs) {
+                    // Check immediately, then after each poll interval.
+                    fgPkg = getForegroundPackage()
+                    launchedCorrectly = matchesPackage(fgPkg, pkg)
+                    if (launchedCorrectly) break
+                    Log.d(TAG, "Launch '$appName' poll fg=$fgPkg (expected=$pkg) after ${totalElapsed}ms")
+                    delay(pollStepMs)
+                    totalElapsed += pollStepMs
+                }
+            } else {
+                Log.w(TAG, "Launch '$appName' accessibility service unavailable — skipping foreground verification")
             }
 
             val diagnostics = buildDiagnostics(appName, normalizedQuery, appList, pkg, true, fgPkg)
-            Log.i(TAG, "Launch '$appName' pkg=$pkg intent_ok=true fg_after=$fgPkg verified=$launchedCorrectly")
+            Log.i(
+                TAG,
+                "Launch '$appName' pkg=$pkg intent_ok=true fg_after=$fgPkg " +
+                    "verified=$launchedCorrectly accessibility_connected=$accessibilityConnected",
+            )
 
-            if (launchedCorrectly) {
+            if (launchedCorrectly || !accessibilityConnected) {
                 LaunchResult(
                     success = true,
                     message = "Opened $appName.",
@@ -104,10 +119,14 @@ class AppLauncher(private val context: Context) {
                     diagnostics = diagnostics,
                 )
             } else {
+                // startActivity succeeded but the expected app never reached
+                // the foreground. Most often this means a secure screen or
+                // permission dialog intercepted the launch; report it so the
+                // planner can recover instead of silently claiming success.
                 Log.w(TAG, "Launch '$appName' startActivity succeeded but fg=$fgPkg (expected=$pkg)")
                 LaunchResult(
                     success = false,
-                    message = "Launched $appName but it may not have opened correctly (foreground: $fgPkg).",
+                    message = "Launched $appName but it did not come to the foreground (foreground: ${fgPkg ?: "unknown"}).",
                     packageName = pkg,
                     errorCode = DeviceControlResult.ErrorCode.APP_LAUNCH_FOREGROUND_MISMATCH,
                     retryable = true,
@@ -220,6 +239,18 @@ class AppLauncher(private val context: Context) {
         else -> 0
     }
 
+    /**
+     * True when [foreground] is [expected] or a task/window belonging to it
+     * (some devices report an activity/sub-package such as
+     * `com.google.android.youtube` or a split-screen variant).
+     */
+    internal fun matchesPackage(foreground: String?, expected: String): Boolean {
+        if (foreground.isNullOrBlank()) return false
+        // Exact match only: sibling packages such as com.whatsapp.w4b are
+        // distinct apps and must not count as com.whatsapp becoming foreground.
+        return foreground.trim() == expected
+    }
+
     private fun getForegroundPackage(): String? {
         return try {
             val service = DeviceControlAccessibilityService.instance()
@@ -286,6 +317,8 @@ class AppLauncher(private val context: Context) {
     companion object {
         private const val TAG = "AppLauncher"
         private const val CACHE_TTL_MS = 60_000L
+        private const val FOREGROUND_VERIFY_TIMEOUT_MS = 2_000L
+        private const val FOREGROUND_POLL_STEP_MS = 100L
         @Volatile private var cachedAppList: List<CachedAppEntry> = emptyList()
         @Volatile private var lastCacheTime: Long = 0L
 

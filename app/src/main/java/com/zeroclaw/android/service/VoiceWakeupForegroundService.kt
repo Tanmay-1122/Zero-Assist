@@ -16,20 +16,25 @@ import android.content.Context
 import android.content.Intent
 import android.content.pm.PackageManager
 import android.content.pm.ServiceInfo
-import android.os.Build
 import android.os.IBinder
 import androidx.core.app.NotificationCompat
+import androidx.core.app.ServiceCompat
 import androidx.core.content.ContextCompat
 import com.zeroclaw.android.R
-import com.zeroclaw.android.ZeroClawApplication
 import com.zeroclaw.android.VoiceAssistantActivity
+import com.zeroclaw.android.ZeroClawApplication
+import com.zeroclaw.android.service.wake.PersonalWakeDetector
+import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.Job
 import kotlinx.coroutines.SupervisorJob
 import kotlinx.coroutines.cancel
+import kotlinx.coroutines.delay
+import kotlinx.coroutines.flow.filterNotNull
 import kotlinx.coroutines.flow.first
+import kotlinx.coroutines.isActive
 import kotlinx.coroutines.launch
-import kotlinx.coroutines.runBlocking
 import kotlinx.coroutines.withTimeoutOrNull
 
 /** Decision for whether the foreground wake-up service may start the detector. */
@@ -56,6 +61,7 @@ object VoiceWakeupForegroundStartGuard {
     fun evaluate(
         status: VoiceWakeupDetectorStatus,
         hasRecordAudioPermission: Boolean,
+        notificationsAllowed: Boolean = true,
     ): VoiceWakeupForegroundStartDecision {
         if (!status.available || !status.foregroundServiceReady) {
             return VoiceWakeupForegroundStartDecision.Blocked(status.message)
@@ -63,28 +69,26 @@ object VoiceWakeupForegroundStartGuard {
         if (status.requiresRecordAudioPermission && !hasRecordAudioPermission) {
             return VoiceWakeupForegroundStartDecision.Blocked(RECORD_AUDIO_REQUIRED_MESSAGE)
         }
+        if (!notificationsAllowed) {
+            return VoiceWakeupForegroundStartDecision.Blocked(WAKE_NOTIFICATION_REQUIRED_MESSAGE)
+        }
         return VoiceWakeupForegroundStartDecision.Ready
     }
 }
 
-/**
- * Foreground-service shell for a future on-device wake-word detector.
- *
- * This service is intentionally guarded: until [VoiceWakeupDetector.status] reports a bundled
- * local detector that is foreground-service-ready, it stops without starting microphone work.
- */
+/** Owns the microphone job through wake, command capture, review and re-arming. */
 class VoiceWakeupForegroundService : Service() {
-    private val serviceScope = CoroutineScope(SupervisorJob() + Dispatchers.Main)
-    private lateinit var detector: VoiceWakeupDetector
-    private lateinit var launchRequests: VoiceAssistantLaunchRequests
+    private val serviceScope = CoroutineScope(SupervisorJob() + Dispatchers.Main.immediate)
+    private lateinit var detector: PersonalWakeDetector
     private lateinit var notifications: VoiceWakeupNotificationManager
-    private var wakeEventJob: kotlinx.coroutines.Job? = null
+    private var overlay: VoiceOverlayController? = null
+    private var listener: Job? = null
+    private var stopping = false
 
     override fun onCreate() {
         super.onCreate()
         val app = application as ZeroClawApplication
         detector = app.voiceWakeupDetector
-        launchRequests = app.voiceAssistantLaunchRequests
         notifications = VoiceWakeupNotificationManager(this)
         notifications.createChannel()
     }
@@ -95,8 +99,26 @@ class VoiceWakeupForegroundService : Service() {
         startId: Int,
     ): Int {
         when (intent?.action) {
-            ACTION_START -> handleStart(startId)
-            ACTION_STOP -> handleStop(startId)
+            ACTION_START -> handleStart()
+            ACTION_STOP -> {
+                if (stopping) return START_NOT_STICKY
+                stopping = true
+                listener?.cancel()
+                detector.inbox.discard()
+                detector.activity.value = null
+                serviceScope.launch {
+                    try {
+                        (application as ZeroClawApplication).settingsRepository.setVoiceWakeupRequested(false)
+                    } catch (e: CancellationException) {
+                        throw e
+                    } catch (_: Exception) {
+                        detector.reportStartFailure("Listening stopped. Turn off wake-up in settings to save this change.")
+                    } finally {
+                        stopForeground(STOP_FOREGROUND_REMOVE)
+                        stopSelf()
+                    }
+                }
+            }
             else -> stopSelf(startId)
         }
         return START_NOT_STICKY
@@ -105,152 +127,79 @@ class VoiceWakeupForegroundService : Service() {
     override fun onBind(intent: Intent?): IBinder? = null
 
     override fun onDestroy() {
-        // Do not block the main thread during teardown: the detector shutdown
-        // may wait on recognizer cleanup. Runs on a background dispatcher,
-        // still bounded by STOP_DETECTOR_TIMEOUT_MS.
-        runBlocking(Dispatchers.Default) {
-            wakeEventJob?.cancel()
-            wakeEventJob = null
-            withTimeoutOrNull(STOP_DETECTOR_TIMEOUT_MS) {
-                detector.stopForegroundWakeup()
-            }
-        }
+        overlay?.close()
+        overlay = null
         serviceScope.cancel()
+        detector.inbox.discard()
         super.onDestroy()
     }
 
-    private fun handleStart(startId: Int) {
-        if (
-            !tryStartForeground(
-                notification = notifications.buildNotification(
-                    contentText = "Checking local wake-up readiness.",
-                ),
-                microphoneActive = false,
-            )
-        ) {
-            stopSelf(startId)
+    private fun handleStart() {
+        if (stopping) return
+        val decision = startDecision()
+        if (decision is VoiceWakeupForegroundStartDecision.Blocked) {
+            fail(decision.message)
             return
         }
-        serviceScope.launch {
-            val status = VoiceWakeupForegroundStartGuard.currentStatusOrUnavailable(detector)
-            when (
-                val decision =
-                    VoiceWakeupForegroundStartGuard.evaluate(
-                        status = status,
-                        hasRecordAudioPermission = hasRecordAudioPermission(),
-                    )
-            ) {
-                VoiceWakeupForegroundStartDecision.Ready -> startDetectorOrStop(startId)
-                is VoiceWakeupForegroundStartDecision.Blocked -> stopWithoutListening(startId, decision.message)
-            }
-        }
-    }
-
-    private suspend fun startDetectorOrStop(startId: Int) {
-        if (
-            !tryStartForeground(
-                notification = notifications.buildNotification(
-                    contentText = "Listening locally for the wake phrase.",
-                ),
-                microphoneActive = true,
+        if (listener?.isActive == true) return
+        val starting = "Starting on-device wake-up…"
+        try {
+            ServiceCompat.startForeground(
+                this,
+                NOTIFICATION_ID,
+                notifications.buildNotification(starting),
+                ServiceInfo.FOREGROUND_SERVICE_TYPE_MICROPHONE,
             )
-        ) {
-            stopWithoutListening(
-                startId = startId,
-                message = MICROPHONE_FOREGROUND_UNAVAILABLE_MESSAGE,
-            )
-            return
+        } catch (_: RuntimeException) {
+            return fail(MICROPHONE_FOREGROUND_UNAVAILABLE_MESSAGE)
         }
-        when (val result = detector.startForegroundWakeup()) {
-            VoiceWakeupStartResult.Started -> collectWakeEvents(startId)
-            is VoiceWakeupStartResult.Unavailable -> stopWithoutListening(startId, result.message)
-            is VoiceWakeupStartResult.Failed -> stopWithoutListening(startId, result.message)
-        }
-    }
-
-    private fun collectWakeEvents(startId: Int) {
-        wakeEventJob?.cancel()
-        wakeEventJob =
-            serviceScope.launch {
-                detector.wakeEvents.collect {
-                    launchRequests.requestOpen()
-                    startActivity(
-                        Intent(this@VoiceWakeupForegroundService, VoiceAssistantActivity::class.java)
-                            .apply {
-                                action = VoiceAssistantIntentRouter.ACTION_OPEN_VOICE_ASSISTANT
-                                addFlags(
-                                    Intent.FLAG_ACTIVITY_NEW_TASK or
-                                        Intent.FLAG_ACTIVITY_SINGLE_TOP,
-                                )
-                            },
-                    )
-                    stopWithoutListening(
-                        startId = startId,
-                        message = "Wake phrase heard.",
-                    )
+        detector.activity.value = starting
+        if (overlay == null) overlay = VoiceOverlayController(application as ZeroClawApplication, serviceScope)
+        listener = serviceScope.launch {
+            val updates = launch {
+                detector.activity.filterNotNull().collect { message ->
+                    if (message != starting) notifications.update(NOTIFICATION_ID, message)
                 }
             }
+            // The channel can be disabled while Android keeps the microphone service alive.
+            val permissions = launch {
+                while (isActive) {
+                    delay(5_000)
+                    val check = startDecision()
+                    if (check is VoiceWakeupForegroundStartDecision.Blocked) {
+                        fail(check.message)
+                        break
+                    }
+                }
+            }
+            try {
+                detector.listen()
+            } catch (e: CancellationException) {
+                throw e
+            } catch (_: LinkageError) {
+                fail("This phone cannot load the bundled voice models.")
+            } catch (_: Exception) {
+                fail("Wake-up stopped. Check microphone access, then switch wake-up off and on.")
+            } finally {
+                updates.cancel()
+                permissions.cancel()
+            }
+        }
     }
 
-    private suspend fun stopWithoutListening(
-        startId: Int,
-        message: String,
-    ) {
-        tryStartForeground(
-            notification = notifications.buildNotification(contentText = message),
-            microphoneActive = false,
-        )
-        detector.stopForegroundWakeup()
+    private fun fail(message: String) {
+        listener?.cancel()
+        detector.inbox.discard()
+        detector.reportStartFailure(message)
         stopForeground(STOP_FOREGROUND_REMOVE)
-        stopSelf(startId)
+        stopSelf()
     }
 
-    private fun handleStop(startId: Int) {
-        serviceScope.launch {
-            wakeEventJob?.cancel()
-            wakeEventJob = null
-            detector.stopForegroundWakeup()
-            stopForeground(STOP_FOREGROUND_REMOVE)
-            stopSelf(startId)
-        }
-    }
-
-    private fun tryStartForeground(
-        notification: Notification,
-        microphoneActive: Boolean,
-    ): Boolean =
-        runCatching {
-            startForegroundCompat(
-                notification = notification,
-                microphoneActive = microphoneActive,
-            )
-        }.isSuccess
-
-    private fun startForegroundCompat(
-        notification: Notification,
-        microphoneActive: Boolean,
-    ) {
-        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q) {
-            startForeground(
-                NOTIFICATION_ID,
-                notification,
-                foregroundServiceType(microphoneActive),
-            )
-        } else {
-            startForeground(NOTIFICATION_ID, notification)
-        }
-    }
-
-    private fun foregroundServiceType(microphoneActive: Boolean): Int =
-        if (microphoneActive && Build.VERSION.SDK_INT >= Build.VERSION_CODES.R) {
-            ServiceInfo.FOREGROUND_SERVICE_TYPE_MICROPHONE
-        } else {
-            ServiceInfo.FOREGROUND_SERVICE_TYPE_SPECIAL_USE
-        }
-
-    private fun hasRecordAudioPermission(): Boolean =
-        ContextCompat.checkSelfPermission(this, Manifest.permission.RECORD_AUDIO) ==
-            PackageManager.PERMISSION_GRANTED
+    private fun startDecision() = VoiceWakeupForegroundStartGuard.evaluate(
+        detector.status.value,
+        ContextCompat.checkSelfPermission(this, Manifest.permission.RECORD_AUDIO) == PackageManager.PERMISSION_GRANTED,
+        canShowWakeNotifications(),
+    )
 
     companion object {
         const val ACTION_START = "com.zeroclaw.android.action.START_VOICE_WAKEUP"
@@ -258,6 +207,12 @@ class VoiceWakeupForegroundService : Service() {
 
         private const val NOTIFICATION_ID = 2
     }
+}
+
+internal fun Context.canShowWakeNotifications(): Boolean {
+    val manager = getSystemService(NotificationManager::class.java) ?: return false
+    return manager.areNotificationsEnabled() &&
+        manager.getNotificationChannel(CHANNEL_ID)?.importance != NotificationManager.IMPORTANCE_NONE
 }
 
 private class VoiceWakeupNotificationManager(
@@ -282,14 +237,20 @@ private class VoiceWakeupNotificationManager(
         notificationManager.createNotificationChannel(channel)
     }
 
+    fun update(id: Int, text: String) {
+        if (notificationManager.areNotificationsEnabled()) {
+            runCatching { notificationManager.notify(id, buildNotification(text)) }
+        }
+    }
+
     fun buildNotification(contentText: String): Notification {
         val contentIntent =
             PendingIntent.getActivity(
                 context,
                 REQUEST_CODE_OPEN,
-                Intent(context, VoiceAssistantActivity::class.java).apply {
-                    action = VoiceAssistantIntentRouter.ACTION_OPEN_VOICE_ASSISTANT
-                },
+                Intent(context, VoiceAssistantActivity::class.java)
+                    .setAction(VoiceAssistantIntentRouter.ACTION_OPEN_VOICE_ASSISTANT)
+                    .addFlags(Intent.FLAG_ACTIVITY_NEW_TASK or Intent.FLAG_ACTIVITY_SINGLE_TOP),
                 PendingIntent.FLAG_IMMUTABLE or PendingIntent.FLAG_UPDATE_CURRENT,
             )
         val stopIntent =
@@ -306,6 +267,8 @@ private class VoiceWakeupNotificationManager(
             .setSmallIcon(R.drawable.ic_notification)
             .setContentTitle("Zero-Assist wake-up")
             .setContentText(contentText)
+            .setStyle(NotificationCompat.BigTextStyle().bigText(contentText))
+            .setVisibility(NotificationCompat.VISIBILITY_PRIVATE)
             .setContentIntent(contentIntent)
             .setOngoing(true)
             .setOnlyAlertOnce(true)
@@ -315,12 +278,14 @@ private class VoiceWakeupNotificationManager(
     }
 
     private companion object {
-        const val CHANNEL_ID = "zeroclaw_voice_wakeup"
         const val REQUEST_CODE_OPEN = 200
         const val REQUEST_CODE_STOP = 201
     }
 }
 
+private const val CHANNEL_ID = "zeroclaw_voice_wakeup"
+internal const val WAKE_NOTIFICATION_REQUIRED_MESSAGE =
+    "Allow wake-up notifications so you can review commands and stop listening."
 private const val RECORD_AUDIO_REQUIRED_MESSAGE =
     "Microphone permission is required for wake-up mode."
 private const val MICROPHONE_FOREGROUND_UNAVAILABLE_MESSAGE =
@@ -328,4 +293,3 @@ private const val MICROPHONE_FOREGROUND_UNAVAILABLE_MESSAGE =
 private const val DETECTOR_STATUS_UNAVAILABLE_MESSAGE =
     "Wake-up detector status is unavailable."
 private const val STATUS_TIMEOUT_MS = 1_000L
-private const val STOP_DETECTOR_TIMEOUT_MS = 1_000L

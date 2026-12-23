@@ -79,6 +79,7 @@ class SandboxProcessManager(private val sandboxManager: LinuxSandboxManager) {
         val running = sessions.values.filter { !it.finished }.map { it.toInfo() }
         val finished = sessions.values.filter { it.finished }.map { it.toInfo() }
         return mapOf(
+            "success" to true,
             "running" to running,
             "finished" to finished,
             "total" to sessions.size,

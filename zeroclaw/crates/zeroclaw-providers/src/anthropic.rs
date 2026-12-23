@@ -1410,7 +1410,6 @@ mod tests {
             tool_use_id: "tool_123".to_string(),
             content: "Result data".to_string(),
             cache_control: Some(CacheControl::ephemeral()),
-        metadata: None,
         };
         let json = serde_json::to_string(&content).unwrap();
         assert!(json.contains(r#""type":"tool_result""#));
@@ -1551,7 +1550,6 @@ mod tests {
                 tool_use_id: "tool_123".to_string(),
                 content: "Result".to_string(),
                 cache_control: None,
-            metadata: None,
             }],
         }];
 

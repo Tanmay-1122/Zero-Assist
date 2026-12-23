@@ -10,6 +10,7 @@
 *.ico binary
 *.icns binary
 *.jar binary
+*.onnx binary
 *.ttf binary
 *.otf binary
 *.hprof binary

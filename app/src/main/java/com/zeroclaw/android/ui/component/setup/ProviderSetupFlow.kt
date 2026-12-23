@@ -289,6 +289,7 @@ fun ProviderSetupFlow(
                 value = selectedModel,
                 onValueChanged = onModelChanged,
                 suggestions = suggestedModels,
+                providerId = selectedProvider,
                 liveSuggestions = availableModels,
                 isLoadingLive = isLoadingModels,
                 isLiveData = isLiveModelData,

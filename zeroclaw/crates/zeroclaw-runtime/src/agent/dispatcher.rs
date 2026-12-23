@@ -1,6 +1,7 @@
 use crate::tools::{Tool, ToolSpec};
 use serde_json::Value;
 use std::fmt::Write;
+use zeroclaw_api::content::ContentBlock;
 use zeroclaw_providers::{ChatMessage, ChatResponse, ConversationMessage, ToolResultMessage};
 
 #[derive(Debug, Clone)]
@@ -16,7 +17,50 @@ pub struct ToolExecutionResult {
     pub output: String,
     pub success: bool,
     pub tool_call_id: Option<String>,
+    /// Structured content blocks (for example screenshots) produced by the tool.
+    pub blocks: Vec<ContentBlock>,
     pub metadata: Option<serde_json::Value>,
+}
+
+/// Renders image content blocks as provider-recognized `[IMAGE:data:...]`
+/// markers so vision-capable providers receive tool screenshots.
+fn image_markers(blocks: &[ContentBlock]) -> Vec<String> {
+    blocks
+        .iter()
+        .filter_map(|block| match block {
+            ContentBlock::Image {
+                mime_type,
+                base64_data,
+                url,
+                alt_text,
+                ..
+            } => {
+                if let Some(data) = base64_data.as_deref().filter(|data| !data.is_empty()) {
+                    Some(format!("[IMAGE:data:{mime_type};base64,{data}]"))
+                } else {
+                    url.as_deref()
+                        .filter(|url| !url.is_empty())
+                        .map(|url| format!("[IMAGE:{url}]"))
+                }
+                .map(|marker| match alt_text.as_deref().filter(|text| !text.is_empty()) {
+                    Some(alt) => format!("{marker} (alt: {alt})"),
+                    None => marker,
+                })
+            }
+            _ => None,
+        })
+        .collect()
+}
+
+fn output_with_blocks(output: &str, blocks: &[ContentBlock]) -> String {
+    let markers = image_markers(blocks);
+    if markers.is_empty() {
+        output.to_string()
+    } else if output.is_empty() {
+        markers.join("\n")
+    } else {
+        format!("{output}\n{}", markers.join("\n"))
+    }
 }
 
 pub trait ToolDispatcher: Send + Sync {
@@ -120,10 +164,11 @@ impl ToolDispatcher for XmlToolDispatcher {
         let mut content = String::new();
         for result in results {
             let status = if result.success { "ok" } else { "error" };
+            let rendered = output_with_blocks(&result.output, &result.blocks);
             let _ = writeln!(
                 content,
                 "<tool_result name=\"{}\" status=\"{}\">\n{}\n</tool_result>",
-                result.name, status, result.output
+                result.name, status, rendered
             );
         }
         ConversationMessage::Chat(ChatMessage::user(format!("[Tool results]\n{content}")))
@@ -201,7 +246,7 @@ impl ToolDispatcher for NativeToolDispatcher {
                     .tool_call_id
                     .clone()
                     .unwrap_or_else(|| "unknown".to_string()),
-                content: result.output.clone(),
+                content: output_with_blocks(&result.output, &result.blocks),
             })
             .collect();
         ConversationMessage::ToolResults(messages)
@@ -328,6 +373,8 @@ mod tests {
             output: "hello".into(),
             success: true,
             tool_call_id: Some("tc1".into()),
+            blocks: Vec::new(),
+            metadata: None,
         }]);
         match msg {
             ConversationMessage::ToolResults(results) => {
@@ -346,6 +393,8 @@ mod tests {
             output: "ok".into(),
             success: true,
             tool_call_id: None,
+            blocks: Vec::new(),
+            metadata: None,
         }]);
         let rendered = match msg {
             ConversationMessage::Chat(chat) => chat.content,
@@ -356,6 +405,68 @@ mod tests {
     }
 
     #[test]
+    fn native_format_results_renders_image_blocks() {
+        let dispatcher = NativeToolDispatcher;
+        let msg = dispatcher.format_results(&[ToolExecutionResult {
+            name: "account_browser".into(),
+            output: "{\"url\":\"https://instagram.com\"}".into(),
+            success: true,
+            tool_call_id: Some("tc-img".into()),
+            blocks: vec![ContentBlock::Image {
+                version: 1,
+                block_id: "shot-1".into(),
+                parent_block_id: None,
+                sequence_index: 0,
+                url: None,
+                mime_type: "image/jpeg".into(),
+                base64_data: Some("AAAA".into()),
+                alt_text: None,
+                state: Default::default(),
+            }],
+            metadata: None,
+        }]);
+
+        match msg {
+            ConversationMessage::ToolResults(results) => {
+                assert_eq!(results.len(), 1);
+                assert!(results[0].content.contains("{\"url\":\"https://instagram.com\"}"));
+                assert!(results[0]
+                    .content
+                    .contains("[IMAGE:data:image/jpeg;base64,AAAA]"));
+            }
+            _ => panic!("expected ToolResults variant"),
+        }
+    }
+
+    #[test]
+    fn xml_format_results_renders_image_blocks() {
+        let dispatcher = XmlToolDispatcher;
+        let msg = dispatcher.format_results(&[ToolExecutionResult {
+            name: "account_browser".into(),
+            output: "ok".into(),
+            success: true,
+            tool_call_id: None,
+            blocks: vec![ContentBlock::Image {
+                version: 1,
+                block_id: "shot-2".into(),
+                parent_block_id: None,
+                sequence_index: 0,
+                url: None,
+                mime_type: "image/png".into(),
+                base64_data: Some("BBBB".into()),
+                alt_text: Some("page".into()),
+                state: Default::default(),
+            }],
+            metadata: None,
+        }]);
+        let rendered = match msg {
+            ConversationMessage::Chat(chat) => chat.content,
+            _ => String::new(),
+        };
+        assert!(rendered.contains("[IMAGE:data:image/png;base64,BBBB] (alt: page)"));
+    }
+
+    #[test]
     fn native_format_results_keeps_tool_call_id() {
         let dispatcher = NativeToolDispatcher;
         let msg = dispatcher.format_results(&[ToolExecutionResult {
@@ -363,6 +474,8 @@ mod tests {
             output: "ok".into(),
             success: true,
             tool_call_id: Some("tc-1".into()),
+            blocks: Vec::new(),
+            metadata: None,
         }]);
 
         match msg {

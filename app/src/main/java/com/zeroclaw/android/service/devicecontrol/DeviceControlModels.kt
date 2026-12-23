@@ -86,6 +86,9 @@ sealed interface DeviceAction {
     data class ShareFile(val uri: String, val mimeType: String? = null, val targetPackage: String? = null) : DeviceAction
     data class Done(val message: String = "Done") : DeviceAction
 
+    /** Planner could not produce an actionable decision. Never treated as success. */
+    data class Failed(val message: String) : DeviceAction
+
     enum class Direction { UP, DOWN }
 }
 

@@ -13,6 +13,7 @@ import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.height
 import androidx.compose.foundation.layout.padding
+import androidx.compose.foundation.layout.width
 import androidx.compose.foundation.rememberScrollState
 import androidx.compose.foundation.text.KeyboardOptions
 import androidx.compose.foundation.verticalScroll
@@ -59,6 +60,7 @@ import com.zeroclaw.android.model.ChannelFieldSpec
 import com.zeroclaw.android.model.ChannelType
 import com.zeroclaw.android.model.ConnectedChannel
 import com.zeroclaw.android.model.FieldInputType
+import com.zeroclaw.android.ui.component.ChannelIcon
 import com.zeroclaw.android.ui.component.CollapsibleSection
 import com.zeroclaw.android.ui.component.setup.ChannelSetupFlow
 import com.zeroclaw.android.ui.screen.settings.apikeys.SaveState
@@ -309,15 +311,22 @@ private fun EditChannelFormContent(
     ) {
         Spacer(modifier = Modifier.height(HEADING_SPACING_DP.dp))
 
-        Text(
-            text =
-                if (channelId != null) {
-                    "Edit ${currentType.displayName}"
-                } else {
-                    "Add ${currentType.displayName}"
-                },
-            style = MaterialTheme.typography.headlineSmall,
-        )
+        Row(verticalAlignment = Alignment.CenterVertically) {
+            ChannelIcon(
+                type = currentType,
+                size = 28.dp,
+            )
+            Spacer(modifier = Modifier.width(10.dp))
+            Text(
+                text =
+                    if (channelId != null) {
+                        "Edit ${currentType.displayName}"
+                    } else {
+                        "Add ${currentType.displayName}"
+                    },
+                style = MaterialTheme.typography.headlineSmall,
+            )
+        }
         if (currentType.tomlKey == "irc" || currentType.tomlKey == "lark") {
             Card(
                 colors =

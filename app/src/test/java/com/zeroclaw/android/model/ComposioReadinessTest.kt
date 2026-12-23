@@ -15,6 +15,17 @@ import org.junit.jupiter.api.Test
 @DisplayName("Composio readiness")
 class ComposioReadinessTest {
     @Test
+    fun `signed in account takes precedence over saved keys and honors the plugin switch`() {
+        for (key in listOf("", "ck_old", "ak_old", "uak_old")) {
+            val account = ComposioReadiness.from(enabled = true, apiKey = key, accountSelected = true)
+            assertEquals(ComposioKeyMode.Account, account.mode)
+            assertTrue(account.isActive)
+            assertFalse(account.usesLegacyRestKey || account.usesSessionsKey)
+            assertFalse(ComposioReadiness.from(false, key, accountSelected = true).isActive)
+        }
+    }
+
+    @Test
     fun `disabled Composio is inactive`() {
         val readiness = ComposioReadiness.from(enabled = false, apiKey = "ck_test")
 

@@ -6,9 +6,17 @@
 
 package com.zeroclaw.android.ui.screen.plugins
 
+import android.content.ActivityNotFoundException
+import android.net.Uri
+import androidx.browser.customtabs.CustomTabsIntent
+import androidx.compose.foundation.Image
+import androidx.compose.foundation.background
+import androidx.compose.foundation.gestures.detectTapGestures
+import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.Column
 import androidx.compose.foundation.layout.Row
 import androidx.compose.foundation.layout.Spacer
+import androidx.compose.foundation.layout.aspectRatio
 import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.height
 import androidx.compose.foundation.layout.padding
@@ -16,6 +24,12 @@ import androidx.compose.foundation.layout.size
 import androidx.compose.foundation.layout.width
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.foundation.text.KeyboardOptions
+import androidx.compose.runtime.rememberCoroutineScope
+import androidx.compose.ui.graphics.ImageBitmap
+import androidx.compose.ui.graphics.asImageBitmap
+import androidx.compose.ui.input.pointer.pointerInput
+import androidx.compose.ui.layout.ContentScale
+import android.graphics.BitmapFactory
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.outlined.CheckCircle
 import androidx.compose.material3.Button
@@ -34,9 +48,12 @@ import androidx.compose.material3.MenuAnchorType
 import androidx.compose.material3.OutlinedButton
 import androidx.compose.material3.OutlinedTextField
 import androidx.compose.material3.Text
+import androidx.compose.material3.TextButton
 import androidx.compose.runtime.Composable
+import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableStateOf
+import androidx.compose.runtime.produceState
 import androidx.compose.runtime.remember
 import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
@@ -50,7 +67,11 @@ import com.zeroclaw.android.ZeroClawApplication
 import com.zeroclaw.android.model.AppSettings
 import com.zeroclaw.android.model.ComposioReadiness
 import com.zeroclaw.android.model.OfficialPlugins
+import com.zeroclaw.android.service.sandbox.AccountSandboxState
+import com.zeroclaw.android.service.sandbox.LinuxDesktopState
 import com.zeroclaw.android.service.sandbox.SandboxState
+import kotlinx.coroutines.delay
+import kotlinx.coroutines.launch
 import com.zeroclaw.android.ui.component.SettingsToggleRow
 import com.zeroclaw.android.ui.component.setup.DeepLinkButton
 import com.zeroclaw.android.ui.screen.settings.SettingsViewModel
@@ -102,6 +123,8 @@ fun OfficialPluginConfigSection(
             OfficialPlugins.SHARED_FOLDER -> SharedFolderConfig(settings, viewModel, onSelectSharedFolder)
             OfficialPlugins.WORKFLOW_FOLDER -> WorkflowFolderConfig(settings, viewModel, onSelectWorkflowFolder)
             OfficialPlugins.LINUX_SANDBOX -> LinuxSandboxConfig()
+            OfficialPlugins.ACCOUNT_SANDBOX -> AccountSandboxConfig(settings, viewModel)
+            OfficialPlugins.LINUX_DESKTOP -> LinuxDesktopConfig(settings, viewModel)
             OfficialPlugins.TERMUX -> TermuxPluginConfigSection(settings = settings, viewModel = viewModel)
             OfficialPlugins.GOOGLE_WORKSPACE -> GoogleWorkspaceConfig(
                 settings = settings,
@@ -364,17 +387,113 @@ private fun BrowserConfig(
     )
 }
 
-/**
- * Composio integration plugin configuration.
- *
- * Controls the Sessions/MCP key and legacy REST settings for third-party
- * tool integrations via Composio. Maps to upstream `[composio]` TOML section.
- */
+/** Browser authorization is available even when the plugin switch is off. */
 @Composable
 private fun ComposioConfig(
     settings: AppSettings,
     viewModel: SettingsViewModel,
+    login: ComposioLoginViewModel = androidx.lifecycle.viewmodel.compose.viewModel(),
 ) {
+    val context = LocalContext.current
+    val progress by login.progress.collectAsStateWithLifecycle()
+    val message by login.message.collectAsStateWithLifecycle()
+    val issue by login.connectionIssue.collectAsStateWithLifecycle()
+    LaunchedEffect(login, context) {
+        login.openBrowser.collect { url ->
+            try {
+                CustomTabsIntent.Builder().build().launchUrl(context, Uri.parse(url))
+            } catch (_: ActivityNotFoundException) {
+                login.cancel(browserUnavailable = true)
+            } catch (_: SecurityException) {
+                login.cancel(browserUnavailable = true)
+            }
+        }
+    }
+
+    ComposioSettingsContent(
+        settings = settings,
+        progress = progress,
+        message = message,
+        issue = issue,
+        signIn = login::signIn,
+        cancel = { login.cancel() },
+        disconnect = login::disconnect,
+        updateKey = viewModel::updateComposioApiKey,
+        updateEntity = viewModel::updateComposioEntityId,
+    )
+}
+
+@Composable
+internal fun ComposioSettingsContent(
+    settings: AppSettings,
+    progress: ComposioStep?,
+    message: String?,
+    issue: String?,
+    signIn: () -> Unit,
+    cancel: () -> Unit,
+    disconnect: () -> Unit,
+    updateKey: (String) -> Unit,
+    updateEntity: (String) -> Unit,
+) {
+    val selected = settings.composioAccountSelected
+    Text("Composio account", style = MaterialTheme.typography.titleMedium)
+    Spacer(Modifier.height(6.dp))
+    Text(
+        when {
+            selected && issue != null -> "Your Composio connection needs attention."
+            selected && settings.composioEnabled -> "Connected. Your assistant can use the apps you’ve authorized."
+            selected -> "Signed in. Turn the plugin back on to resume access."
+            else -> "Sign in with Google or another Composio login to let your assistant use your connected apps."
+        },
+        style = MaterialTheme.typography.bodyMedium,
+    )
+    Spacer(Modifier.height(12.dp))
+    if (progress != null) {
+        LinearProgressIndicator(Modifier.fillMaxWidth())
+        Text(progress.label, style = MaterialTheme.typography.bodySmall, modifier = Modifier.padding(top = 8.dp))
+        if (progress != ComposioStep.Disconnecting) {
+            TextButton(onClick = cancel) { Text("Cancel sign-in") }
+        }
+    } else {
+        if (!selected || issue != null) {
+            Button(onClick = signIn, modifier = Modifier.fillMaxWidth()) {
+                Text(if (selected) "Reconnect Composio" else "Sign in to Composio")
+            }
+        }
+        if (selected) {
+            OutlinedButton(onClick = disconnect, modifier = Modifier.fillMaxWidth()) {
+                Text("Disconnect account")
+            }
+        }
+        (message ?: issue)?.let {
+            Text(it, style = MaterialTheme.typography.bodySmall, color = MaterialTheme.colorScheme.error)
+        }
+    }
+    Text(
+        "Gmail and other apps may ask for separate approval the first time you use them.",
+        style = MaterialTheme.typography.bodySmall,
+        color = MaterialTheme.colorScheme.onSurfaceVariant,
+        modifier = Modifier.padding(top = 6.dp),
+    )
+    if (selected) {
+        if (settings.composioApiKey.isNotBlank()) {
+            Text(
+                "Your saved key is inactive. Disconnect this account to use the key again.",
+                style = MaterialTheme.typography.bodySmall,
+                modifier = Modifier.padding(top = 8.dp),
+            )
+        }
+        return
+    }
+    if (progress != null) return
+    var showKey by remember { mutableStateOf(settings.composioApiKey.isNotBlank()) }
+    TextButton(onClick = { showKey = !showKey }) {
+        Text(if (showKey) "Hide API key settings" else "Use an API key instead")
+    }
+    if (!showKey) return
+    if (!settings.composioEnabled) {
+        Text("Enable the plugin above to use a manual key.", style = MaterialTheme.typography.bodySmall)
+    }
     val readiness =
         ComposioReadiness.from(
             enabled = settings.composioEnabled,
@@ -384,7 +503,7 @@ private fun ComposioConfig(
     OutlinedTextField(
         colors = zeroAssistOutlinedTextFieldColors(),
         value = settings.composioApiKey,
-        onValueChange = { viewModel.updateComposioApiKey(it) },
+        onValueChange = updateKey,
         label = { Text("Composio key") },
         supportingText = {
             Text(
@@ -395,6 +514,7 @@ private fun ComposioConfig(
         singleLine = true,
         enabled = settings.composioEnabled,
         visualTransformation = PasswordVisualTransformation(),
+        keyboardOptions = KeyboardOptions(keyboardType = KeyboardType.Password),
         modifier = Modifier.fillMaxWidth(),
     )
 
@@ -422,7 +542,7 @@ private fun ComposioConfig(
         OutlinedTextField(
             colors = zeroAssistOutlinedTextFieldColors(),
             value = settings.composioEntityId,
-            onValueChange = { viewModel.updateComposioEntityId(it) },
+            onValueChange = updateEntity,
             label = { Text("Legacy REST user/entity ID") },
             supportingText = {
                 Text("Only used by legacy REST keys. ck_ Sessions keys ignore this value.")
@@ -683,6 +803,866 @@ private fun LinuxSandboxConfig() {
                     Text("Retry Install")
                 }
             }
+        }
+    }
+}
+
+/**
+ * Account sandbox plugin configuration.
+ *
+ * Installs the GUI stack (Xvfb + Chromium + Node helper), starts/stops the
+ * supervisor, provides an in-app Virtual Desktop for manual login/2FA/captcha
+ * and screenshots, and offers an explicit "Disconnect account" action that
+ * deletes the persistent browser profile. Resetting the regular Linux sandbox
+ * does not remove the account profile.
+ */
+@Composable
+private fun AccountSandboxConfig(
+    settings: AppSettings,
+    viewModel: SettingsViewModel,
+) {
+    val context = LocalContext.current
+    val app = context.applicationContext as ZeroClawApplication
+    val state by app.accountSandboxManager.state.collectAsStateWithLifecycle()
+    val scope = rememberCoroutineScope()
+    var statusText by remember { mutableStateOf("") }
+    var screenshot by remember { mutableStateOf<ImageBitmap?>(null) }
+    var remoteInput by remember { mutableStateOf("") }
+    var actionError by remember { mutableStateOf("") }
+    var busy by remember { mutableStateOf(false) }
+    val diskUsageMb by produceState(0L, state) {
+        value = kotlinx.coroutines.withContext(kotlinx.coroutines.Dispatchers.IO) {
+            app.accountSandboxManager.getDiskUsageMB()
+        }
+    }
+
+    LaunchedEffect(Unit) {
+        app.accountSandboxManager.refreshInstallState()
+    }
+
+    LaunchedEffect(state) {
+        if (state is AccountSandboxState.Running) {
+            while (true) {
+                runCatching { app.accountSandboxManager.screenshotBytes() }
+                    .getOrNull()
+                    ?.let { bytes ->
+                        runCatching { BitmapFactory.decodeByteArray(bytes, 0, bytes.size) }
+                            .getOrNull()
+                            ?.let { bitmap ->
+                                screenshot = bitmap.asImageBitmap()
+                            }
+                    }
+                runCatching { app.accountSandboxManager.currentStatus() }
+                    .getOrNull()
+                    ?.let { status ->
+                        statusText = buildString {
+                            val url = status["url"] as? String ?: ""
+                            val title = status["title"] as? String ?: ""
+                            if (url.isNotBlank()) append("$url\n")
+                            if (title.isNotBlank()) append("$title\n")
+                            if (status["challenge"] == true) {
+                                append("Manual action needed: ")
+                                append(status["challenge_reason"] as? String ?: "complete the login/2FA challenge in Virtual Desktop.")
+                            }
+                        }.trim()
+                    }
+                delay(2000)
+            }
+        } else {
+            screenshot = null
+            statusText = ""
+        }
+    }
+
+    Column {
+        Spacer(Modifier.height(8.dp))
+        Card(
+            modifier = Modifier.fillMaxWidth(),
+            shape = RoundedCornerShape(12.dp),
+            colors = CardDefaults.cardColors(
+                containerColor = MaterialTheme.colorScheme.errorContainer,
+            ),
+        ) {
+            Column(Modifier.padding(12.dp)) {
+                Text(
+                    text = "Automation & account risk",
+                    style = MaterialTheme.typography.titleSmall,
+                    color = MaterialTheme.colorScheme.onErrorContainer,
+                )
+                Spacer(Modifier.height(4.dp))
+                Text(
+                    text = "This sandbox keeps a logged-in browser profile and lets the agent operate the site on your " +
+                        "behalf using browser and desktop tools only. It never gives shell access to the profile. " +
+                        "Some sites (including Meta/Instagram) restrict automated interaction; use the official API " +
+                        "where possible, expect challenges, and never share your password or one-time codes in chat. " +
+                        "You log in manually in Virtual Desktop and can disconnect at any time.",
+                    style = MaterialTheme.typography.bodySmall,
+                    color = MaterialTheme.colorScheme.onErrorContainer,
+                )
+            }
+        }
+        Spacer(Modifier.height(12.dp))
+
+        when (val current = state) {
+            is AccountSandboxState.NotInstalled -> {
+                Text(
+                    text = "Account Sandbox is not installed. Installing adds Xvfb, Chromium, and Node.js to the " +
+                        "Linux sandbox rootfs. The regular Linux sandbox stays headless for terminal tasks.",
+                    style = MaterialTheme.typography.bodyMedium,
+                )
+                Spacer(Modifier.height(8.dp))
+                Button(
+                    onClick = {
+                        scope.launch { app.accountSandboxManager.installGuiStack() }
+                    },
+                ) {
+                    Text("Install Account Sandbox")
+                }
+            }
+
+            is AccountSandboxState.Installing -> {
+                Text(current.message, style = MaterialTheme.typography.bodyMedium)
+                Spacer(Modifier.height(8.dp))
+                LinearProgressIndicator(modifier = Modifier.fillMaxWidth())
+            }
+
+            is AccountSandboxState.Starting -> {
+                Text("Starting Chromium on the virtual display...", style = MaterialTheme.typography.bodyMedium)
+                Spacer(Modifier.height(8.dp))
+                LinearProgressIndicator(modifier = Modifier.fillMaxWidth())
+            }
+
+            is AccountSandboxState.Stopped -> {
+                Text("Account Sandbox is installed and stopped.", style = MaterialTheme.typography.bodyMedium)
+                Spacer(Modifier.height(4.dp))
+                Text(
+                    text = if (app.accountSandboxManager.hasAccountProfile()) {
+                        "Account profile: saved (stays logged in)"
+                    } else {
+                        "Account profile: not set up yet"
+                    },
+                    style = MaterialTheme.typography.bodySmall,
+                    color = MaterialTheme.colorScheme.onSurfaceVariant,
+                )
+                Text(
+                    text = "Disk usage: $diskUsageMb MB",
+                    style = MaterialTheme.typography.bodySmall,
+                    color = MaterialTheme.colorScheme.onSurfaceVariant,
+                )
+                Spacer(Modifier.height(8.dp))
+                Row {
+                    Button(
+                        onClick = {
+                            busy = true
+                            actionError = ""
+                            scope.launch {
+                                runCatching { app.accountSandboxManager.start() }
+                                    .onFailure { actionError = it.message ?: "Could not start the account browser" }
+                                busy = false
+                            }
+                        },
+                        enabled = !busy,
+                    ) {
+                        Text("Start Virtual Desktop")
+                    }
+                    Spacer(Modifier.width(8.dp))
+                    OutlinedButton(
+                        onClick = {
+                            scope.launch { app.accountSandboxManager.disconnectAccount() }
+                        },
+                        enabled = !busy && app.accountSandboxManager.hasAccountProfile(),
+                        colors = ButtonDefaults.outlinedButtonColors(
+                            contentColor = MaterialTheme.colorScheme.error,
+                        ),
+                    ) {
+                        Text("Disconnect Account")
+                    }
+                }
+            }
+
+            is AccountSandboxState.Running -> {
+                Text(
+                    text = "Virtual Desktop (1440x900)",
+                    style = MaterialTheme.typography.titleSmall,
+                )
+                Spacer(Modifier.height(4.dp))
+                Text(
+                    text = statusText.ifBlank { "Use the desktop below to sign in manually, or let the agent operate the page." },
+                    style = MaterialTheme.typography.bodySmall,
+                    color = MaterialTheme.colorScheme.onSurfaceVariant,
+                )
+                Spacer(Modifier.height(8.dp))
+                val image = screenshot
+                if (image != null) {
+                    val interactionModifier = Modifier
+                        .fillMaxWidth()
+                        .aspectRatio(1440f / 900f)
+                        .pointerInput(Unit) {
+                            detectTapGestures { offset ->
+                                val x = (offset.x / size.width * 1440).toInt().coerceIn(0, 1439)
+                                val y = (offset.y / size.height * 900).toInt().coerceIn(0, 899)
+                                actionError = ""
+                                scope.launch {
+                                    runCatching { app.accountSandboxManager.tap(x, y) }
+                                        .onFailure { actionError = it.message ?: "Tap failed" }
+                                }
+                            }
+                        }
+                    Image(
+                        bitmap = image,
+                        contentDescription = "Account sandbox virtual desktop",
+                        contentScale = ContentScale.FillBounds,
+                        modifier = interactionModifier,
+                    )
+                } else {
+                    Box(
+                        modifier = Modifier
+                            .fillMaxWidth()
+                            .aspectRatio(1440f / 900f)
+                            .background(MaterialTheme.colorScheme.surfaceVariant),
+                        contentAlignment = Alignment.Center,
+                    ) {
+                        Text("Capturing screenshot...", style = MaterialTheme.typography.bodySmall)
+                    }
+                }
+                Spacer(Modifier.height(8.dp))
+                Row(verticalAlignment = Alignment.CenterVertically) {
+                    OutlinedTextField(
+                        colors = zeroAssistOutlinedTextFieldColors(),
+                        value = remoteInput,
+                        onValueChange = { remoteInput = it },
+                        label = { Text("Type into focused field") },
+                        singleLine = true,
+                        modifier = Modifier.weight(1f),
+                    )
+                    Spacer(Modifier.width(8.dp))
+                    FilledTonalButton(
+                        onClick = {
+                            val text = remoteInput
+                            remoteInput = ""
+                            actionError = ""
+                            scope.launch {
+                                runCatching { app.accountSandboxManager.typeText(text) }
+                                    .onFailure { actionError = it.message ?: "Type failed" }
+                            }
+                        },
+                    ) {
+                        Text("Type")
+                    }
+                }
+                Spacer(Modifier.height(8.dp))
+                Row {
+                    FilledTonalButton(
+                        onClick = {
+                            actionError = ""
+                            scope.launch {
+                                runCatching { app.accountSandboxManager.pressKey("Enter") }
+                                    .onFailure { actionError = it.message ?: "Key failed" }
+                            }
+                        },
+                    ) { Text("Enter") }
+                    Spacer(Modifier.width(8.dp))
+                    FilledTonalButton(
+                        onClick = {
+                            actionError = ""
+                            scope.launch {
+                                runCatching { app.accountSandboxManager.pressKey("Tab") }
+                                    .onFailure { actionError = it.message ?: "Key failed" }
+                            }
+                        },
+                    ) { Text("Tab") }
+                    Spacer(Modifier.width(8.dp))
+                    FilledTonalButton(
+                        onClick = {
+                            actionError = ""
+                            scope.launch {
+                                runCatching { app.accountSandboxManager.scroll(600) }
+                                    .onFailure { actionError = it.message ?: "Scroll failed" }
+                            }
+                        },
+                    ) { Text("Scroll down") }
+                }
+                Spacer(Modifier.height(8.dp))
+                Row {
+                    OutlinedButton(
+                        onClick = {
+                            busy = true
+                            scope.launch {
+                                runCatching { app.accountSandboxManager.stop() }
+                                    .onFailure { actionError = it.message ?: "Stop failed" }
+                                busy = false
+                            }
+                        },
+                        enabled = !busy,
+                    ) {
+                        Text("Stop Browser")
+                    }
+                    Spacer(Modifier.width(8.dp))
+                    OutlinedButton(
+                        onClick = {
+                            scope.launch {
+                                app.accountSandboxManager.stop()
+                                app.accountSandboxManager.disconnectAccount()
+                            }
+                        },
+                        colors = ButtonDefaults.outlinedButtonColors(
+                            contentColor = MaterialTheme.colorScheme.error,
+                        ),
+                    ) {
+                        Text("Disconnect Account")
+                    }
+                }
+                if (actionError.isNotBlank()) {
+                    Text(
+                        text = actionError,
+                        style = MaterialTheme.typography.bodySmall,
+                        color = MaterialTheme.colorScheme.error,
+                        modifier = Modifier.padding(top = 4.dp),
+                    )
+                }
+            }
+
+            is AccountSandboxState.Error -> {
+                Text(
+                    text = "Error: ${current.message}",
+                    style = MaterialTheme.typography.bodyMedium,
+                    color = MaterialTheme.colorScheme.error,
+                )
+                Spacer(Modifier.height(8.dp))
+                Row {
+                    Button(
+                        onClick = {
+                            busy = true
+                            actionError = ""
+                            scope.launch {
+                                runCatching { app.accountSandboxManager.start() }
+                                    .onFailure { actionError = it.message ?: "Retry failed" }
+                                busy = false
+                            }
+                        },
+                        enabled = !busy,
+                    ) {
+                        Text("Retry Start")
+                    }
+                    Spacer(Modifier.width(8.dp))
+                    OutlinedButton(
+                        onClick = {
+                            scope.launch { app.accountSandboxManager.disconnectAccount() }
+                        },
+                        colors = ButtonDefaults.outlinedButtonColors(
+                            contentColor = MaterialTheme.colorScheme.error,
+                        ),
+                    ) {
+                        Text("Disconnect Account")
+                    }
+                }
+            }
+        }
+
+        Spacer(Modifier.height(16.dp))
+        SettingsToggleRow(
+            title = "Enable Account Sandbox",
+            subtitle = "Expose account_browser and account_desktop tools to agents",
+            checked = settings.accountSandboxEnabled,
+            onCheckedChange = { viewModel.updateAccountSandboxEnabled(it) },
+            contentDescription = "Enable Account Sandbox",
+        )
+        Spacer(Modifier.height(8.dp))
+        OutlinedTextField(
+            colors = zeroAssistOutlinedTextFieldColors(),
+            value = settings.accountSandboxAllowedDomains,
+            onValueChange = { viewModel.updateAccountSandboxAllowedDomains(it) },
+            label = { Text("Allowed domains") },
+            supportingText = { Text("Comma-separated host suffixes (e.g. instagram.com, facebook.com)") },
+            minLines = 2,
+            modifier = Modifier.fillMaxWidth(),
+        )
+        Spacer(Modifier.height(8.dp))
+        OutlinedTextField(
+            colors = zeroAssistOutlinedTextFieldColors(),
+            value = settings.accountSandboxMaxActionsPerHour.toString(),
+            onValueChange = { value ->
+                value.toIntOrNull()?.takeIf { it > 0 }?.let { viewModel.updateAccountSandboxMaxActionsPerHour(it) }
+            },
+            label = { Text("Max actions per hour") },
+            keyboardOptions = KeyboardOptions(keyboardType = KeyboardType.Number),
+            singleLine = true,
+            modifier = Modifier.fillMaxWidth(),
+        )
+        Spacer(Modifier.height(4.dp))
+        Text(
+            text = "The account profile lives in app-private storage outside the Linux sandbox and is never mounted " +
+                "into sandbox_execute. Reset Sandbox does not delete it; use Disconnect Account to remove it.",
+            style = MaterialTheme.typography.bodySmall,
+            color = MaterialTheme.colorScheme.onSurfaceVariant,
+        )
+        if (state is AccountSandboxState.NotInstalled) {
+            Spacer(Modifier.height(8.dp))
+            Text(
+                text = "The regular Linux Sandbox must be installed first; this installer prepares it automatically.",
+                style = MaterialTheme.typography.bodySmall,
+                color = MaterialTheme.colorScheme.onSurfaceVariant,
+            )
+        }
+    }
+}
+
+/**
+ * Linux Desktop (XFCE) plugin configuration.
+ *
+ * Installs the XFCE desktop stack on top of the existing Linux sandbox
+ * rootfs, starts/stops the desktop supervisor on a private display (`:2`), and
+ * provides an embedded 1440x900 viewer with tap, long-press right-click,
+ * typing, key, scroll, and app-launch controls. The desktop workspace is
+ * app-private and is never mounted into `sandbox_execute` or the Account
+ * Sandbox.
+ */
+@Composable
+private fun LinuxDesktopConfig(
+    settings: AppSettings,
+    viewModel: SettingsViewModel,
+) {
+    val context = LocalContext.current
+    val app = context.applicationContext as ZeroClawApplication
+    val state by app.linuxDesktopManager.state.collectAsStateWithLifecycle()
+    val scope = rememberCoroutineScope()
+    var statusText by remember { mutableStateOf("") }
+    var screenshot by remember { mutableStateOf<ImageBitmap?>(null) }
+    var remoteInput by remember { mutableStateOf("") }
+    var launchCommand by remember { mutableStateOf("xfce4-terminal") }
+    var actionError by remember { mutableStateOf("") }
+    var busy by remember { mutableStateOf(false) }
+    val diskUsageMb by produceState(0L, state) {
+        value = kotlinx.coroutines.withContext(kotlinx.coroutines.Dispatchers.IO) {
+            app.linuxDesktopManager.getDiskUsageMB()
+        }
+    }
+
+    LaunchedEffect(Unit) {
+        app.linuxDesktopManager.refreshInstallState()
+    }
+
+    LaunchedEffect(state) {
+        if (state is LinuxDesktopState.Running) {
+            while (true) {
+                runCatching { app.linuxDesktopManager.screenshotBytes() }
+                    .getOrNull()
+                    ?.let { bytes ->
+                        val decoded = kotlinx.coroutines.withContext(kotlinx.coroutines.Dispatchers.Default) {
+                            runCatching { BitmapFactory.decodeByteArray(bytes, 0, bytes.size) }.getOrNull()
+                        }
+                        if (decoded != null) {
+                            screenshot = decoded.asImageBitmap()
+                        }
+                    }
+                runCatching { app.linuxDesktopManager.currentStatus() }
+                    .getOrNull()
+                    ?.let { status ->
+                        statusText = buildString {
+                            val display = status["display"] as? String ?: ":2"
+                            val environment = status["desktop_environment"] as? String ?: "xfce4"
+                            append("$environment on $display")
+                            if (status["session_alive"] == true) append(" - session active")
+                        }
+                    }
+                delay(2000)
+            }
+        } else {
+            screenshot = null
+            statusText = ""
+        }
+    }
+
+    Column {
+        Spacer(Modifier.height(8.dp))
+        Card(
+            modifier = Modifier.fillMaxWidth(),
+            shape = RoundedCornerShape(12.dp),
+            colors = CardDefaults.cardColors(
+                containerColor = MaterialTheme.colorScheme.surfaceVariant,
+            ),
+        ) {
+            Column(Modifier.padding(12.dp)) {
+                Text(
+                    text = "Isolated desktop",
+                    style = MaterialTheme.typography.titleSmall,
+                )
+                Spacer(Modifier.height(4.dp))
+                Text(
+                    text = "XFCE runs inside the same Alpine rootfs as the Linux sandbox on a private display. It can " +
+                        "only see sandbox files and the desktop workspace, not your real device files or the " +
+                        "logged-in Account Sandbox browser. Installing adds the XFCE desktop packages to the " +
+                        "sandbox rootfs, so it needs extra disk space and a network connection.",
+                    style = MaterialTheme.typography.bodySmall,
+                    color = MaterialTheme.colorScheme.onSurfaceVariant,
+                )
+            }
+        }
+        Spacer(Modifier.height(12.dp))
+
+        when (val current = state) {
+            is LinuxDesktopState.NotInstalled -> {
+                Text(
+                    text = "Linux Desktop is not installed. Installing adds XFCE, Xvfb, xdotool, scrot, and D-Bus " +
+                        "to the Linux sandbox rootfs. The regular Linux sandbox stays headless for terminal tasks.",
+                    style = MaterialTheme.typography.bodyMedium,
+                )
+                Spacer(Modifier.height(8.dp))
+                Button(
+                    onClick = {
+                        scope.launch { app.linuxDesktopManager.installGuiStack() }
+                    },
+                ) {
+                    Text("Install Linux Desktop")
+                }
+            }
+
+            is LinuxDesktopState.Installing -> {
+                Text(current.message, style = MaterialTheme.typography.bodyMedium)
+                Spacer(Modifier.height(8.dp))
+                LinearProgressIndicator(modifier = Modifier.fillMaxWidth())
+            }
+
+            is LinuxDesktopState.Starting -> {
+                Text("Starting XFCE on the virtual display...", style = MaterialTheme.typography.bodyMedium)
+                Spacer(Modifier.height(8.dp))
+                LinearProgressIndicator(modifier = Modifier.fillMaxWidth())
+            }
+
+            is LinuxDesktopState.Stopped -> {
+                Text("Linux Desktop is installed and stopped.", style = MaterialTheme.typography.bodyMedium)
+                Spacer(Modifier.height(4.dp))
+                Text(
+                    text = if (app.linuxDesktopManager.hasWorkspace()) {
+                        "Desktop workspace: saved"
+                    } else {
+                        "Desktop workspace: fresh"
+                    },
+                    style = MaterialTheme.typography.bodySmall,
+                    color = MaterialTheme.colorScheme.onSurfaceVariant,
+                )
+                Text(
+                    text = "Desktop data usage: $diskUsageMb MB",
+                    style = MaterialTheme.typography.bodySmall,
+                    color = MaterialTheme.colorScheme.onSurfaceVariant,
+                )
+                Spacer(Modifier.height(8.dp))
+                Row {
+                    Button(
+                        onClick = {
+                            busy = true
+                            actionError = ""
+                            scope.launch {
+                                runCatching { app.linuxDesktopManager.start() }
+                                    .onFailure { actionError = it.message ?: "Could not start the Linux desktop" }
+                                busy = false
+                            }
+                        },
+                        enabled = !busy,
+                    ) {
+                        Text("Start Desktop")
+                    }
+                    Spacer(Modifier.width(8.dp))
+                    OutlinedButton(
+                        onClick = {
+                            scope.launch { app.linuxDesktopManager.reset() }
+                        },
+                        enabled = !busy,
+                        colors = ButtonDefaults.outlinedButtonColors(
+                            contentColor = MaterialTheme.colorScheme.error,
+                        ),
+                    ) {
+                        Text("Reset Workspace")
+                    }
+                }
+            }
+
+            is LinuxDesktopState.Running -> {
+                Text(
+                    text = "Linux Desktop (1440x900)",
+                    style = MaterialTheme.typography.titleSmall,
+                )
+                Spacer(Modifier.height(4.dp))
+                Text(
+                    text = statusText.ifBlank { "Tap to click, long-press to right-click, or launch an app below." },
+                    style = MaterialTheme.typography.bodySmall,
+                    color = MaterialTheme.colorScheme.onSurfaceVariant,
+                )
+                Spacer(Modifier.height(8.dp))
+                val image = screenshot
+                if (image != null) {
+                    val interactionModifier = Modifier
+                        .fillMaxWidth()
+                        .aspectRatio(1440f / 900f)
+                        .pointerInput(Unit) {
+                            detectTapGestures(
+                                onTap = { offset ->
+                                    val x = (offset.x / size.width * 1440).toInt().coerceIn(0, 1439)
+                                    val y = (offset.y / size.height * 900).toInt().coerceIn(0, 899)
+                                    actionError = ""
+                                    scope.launch {
+                                        runCatching { app.linuxDesktopManager.tap(x, y) }
+                                            .onFailure { actionError = it.message ?: "Tap failed" }
+                                    }
+                                },
+                                onLongPress = { offset ->
+                                    val x = (offset.x / size.width * 1440).toInt().coerceIn(0, 1439)
+                                    val y = (offset.y / size.height * 900).toInt().coerceIn(0, 899)
+                                    actionError = ""
+                                    scope.launch {
+                                        runCatching { app.linuxDesktopManager.rightClick(x, y) }
+                                            .onFailure { actionError = it.message ?: "Right-click failed" }
+                                    }
+                                },
+                            )
+                        }
+                    Image(
+                        bitmap = image,
+                        contentDescription = "Linux desktop virtual display",
+                        contentScale = ContentScale.FillBounds,
+                        modifier = interactionModifier,
+                    )
+                } else {
+                    Box(
+                        modifier = Modifier
+                            .fillMaxWidth()
+                            .aspectRatio(1440f / 900f)
+                            .background(MaterialTheme.colorScheme.surfaceVariant),
+                        contentAlignment = Alignment.Center,
+                    ) {
+                        Text("Capturing screenshot...", style = MaterialTheme.typography.bodySmall)
+                    }
+                }
+                Spacer(Modifier.height(8.dp))
+                Row(verticalAlignment = Alignment.CenterVertically) {
+                    OutlinedTextField(
+                        colors = zeroAssistOutlinedTextFieldColors(),
+                        value = remoteInput,
+                        onValueChange = { remoteInput = it },
+                        label = { Text("Type into focused window") },
+                        singleLine = true,
+                        modifier = Modifier.weight(1f),
+                    )
+                    Spacer(Modifier.width(8.dp))
+                    FilledTonalButton(
+                        onClick = {
+                            val text = remoteInput
+                            remoteInput = ""
+                            actionError = ""
+                            scope.launch {
+                                runCatching { app.linuxDesktopManager.typeText(text) }
+                                    .onFailure { actionError = it.message ?: "Type failed" }
+                            }
+                        },
+                    ) {
+                        Text("Type")
+                    }
+                }
+                Spacer(Modifier.height(8.dp))
+                Row {
+                    FilledTonalButton(
+                        onClick = {
+                            actionError = ""
+                            scope.launch {
+                                runCatching { app.linuxDesktopManager.pressKey("Enter") }
+                                    .onFailure { actionError = it.message ?: "Key failed" }
+                            }
+                        },
+                    ) { Text("Enter") }
+                    Spacer(Modifier.width(8.dp))
+                    FilledTonalButton(
+                        onClick = {
+                            actionError = ""
+                            scope.launch {
+                                runCatching { app.linuxDesktopManager.pressKey("Tab") }
+                                    .onFailure { actionError = it.message ?: "Key failed" }
+                            }
+                        },
+                    ) { Text("Tab") }
+                    Spacer(Modifier.width(8.dp))
+                    FilledTonalButton(
+                        onClick = {
+                            actionError = ""
+                            scope.launch {
+                                runCatching { app.linuxDesktopManager.pressKey("Escape") }
+                                    .onFailure { actionError = it.message ?: "Key failed" }
+                            }
+                        },
+                    ) { Text("Escape") }
+                    Spacer(Modifier.width(8.dp))
+                    FilledTonalButton(
+                        onClick = {
+                            actionError = ""
+                            scope.launch {
+                                runCatching { app.linuxDesktopManager.scroll(600) }
+                                    .onFailure { actionError = it.message ?: "Scroll failed" }
+                            }
+                        },
+                    ) { Text("Scroll down") }
+                }
+                Spacer(Modifier.height(8.dp))
+                Row {
+                    FilledTonalButton(
+                        onClick = {
+                            actionError = ""
+                            scope.launch {
+                                runCatching { app.linuxDesktopManager.launchApp("xfce4-terminal") }
+                                    .onFailure { actionError = it.message ?: "Launch failed" }
+                            }
+                        },
+                    ) { Text("Terminal") }
+                    Spacer(Modifier.width(8.dp))
+                    FilledTonalButton(
+                        onClick = {
+                            actionError = ""
+                            scope.launch {
+                                runCatching { app.linuxDesktopManager.launchApp("thunar") }
+                                    .onFailure { actionError = it.message ?: "Launch failed" }
+                            }
+                        },
+                    ) { Text("Files") }
+                    Spacer(Modifier.width(8.dp))
+                    FilledTonalButton(
+                        onClick = {
+                            actionError = ""
+                            scope.launch {
+                                runCatching { app.linuxDesktopManager.launchApp("mousepad") }
+                                    .onFailure { actionError = it.message ?: "Launch failed" }
+                            }
+                        },
+                    ) { Text("Editor") }
+                }
+                Spacer(Modifier.height(8.dp))
+                Row(verticalAlignment = Alignment.CenterVertically) {
+                    OutlinedTextField(
+                        colors = zeroAssistOutlinedTextFieldColors(),
+                        value = launchCommand,
+                        onValueChange = { launchCommand = it },
+                        label = { Text("Launch command") },
+                        singleLine = true,
+                        modifier = Modifier.weight(1f),
+                    )
+                    Spacer(Modifier.width(8.dp))
+                    FilledTonalButton(
+                        onClick = {
+                            val command = launchCommand.trim()
+                            actionError = ""
+                            scope.launch {
+                                runCatching { app.linuxDesktopManager.launchApp(command) }
+                                    .onFailure { actionError = it.message ?: "Launch failed" }
+                            }
+                        },
+                        enabled = launchCommand.isNotBlank(),
+                    ) {
+                        Text("Launch")
+                    }
+                }
+                Spacer(Modifier.height(8.dp))
+                Row {
+                    OutlinedButton(
+                        onClick = {
+                            busy = true
+                            scope.launch {
+                                runCatching { app.linuxDesktopManager.stop() }
+                                    .onFailure { actionError = it.message ?: "Stop failed" }
+                                busy = false
+                            }
+                        },
+                        enabled = !busy,
+                    ) {
+                        Text("Stop Desktop")
+                    }
+                    Spacer(Modifier.width(8.dp))
+                    OutlinedButton(
+                        onClick = {
+                            scope.launch { app.linuxDesktopManager.reset() }
+                        },
+                        colors = ButtonDefaults.outlinedButtonColors(
+                            contentColor = MaterialTheme.colorScheme.error,
+                        ),
+                    ) {
+                        Text("Reset Workspace")
+                    }
+                }
+                if (actionError.isNotBlank()) {
+                    Text(
+                        text = actionError,
+                        style = MaterialTheme.typography.bodySmall,
+                        color = MaterialTheme.colorScheme.error,
+                        modifier = Modifier.padding(top = 4.dp),
+                    )
+                }
+            }
+
+            is LinuxDesktopState.Error -> {
+                val installNeeded = !app.linuxDesktopManager.isGuiStackInstalled()
+                Text(
+                    text = "Error: ${current.message}",
+                    style = MaterialTheme.typography.bodyMedium,
+                    color = MaterialTheme.colorScheme.error,
+                )
+                Spacer(Modifier.height(8.dp))
+                Row {
+                    Button(
+                        onClick = {
+                            busy = true
+                            actionError = ""
+                            scope.launch {
+                                runCatching {
+                                    if (installNeeded) {
+                                        app.linuxDesktopManager.installAndAwait()
+                                    } else {
+                                        app.linuxDesktopManager.start()
+                                    }
+                                }.onFailure {
+                                    actionError =
+                                        it.message ?: if (installNeeded) "Retry install failed" else "Retry failed"
+                                }
+                                busy = false
+                            }
+                        },
+                        enabled = !busy,
+                    ) {
+                        Text(if (installNeeded) "Retry Install" else "Retry Start")
+                    }
+                    Spacer(Modifier.width(8.dp))
+                    OutlinedButton(
+                        onClick = {
+                            scope.launch { app.linuxDesktopManager.reset() }
+                        },
+                        colors = ButtonDefaults.outlinedButtonColors(
+                            contentColor = MaterialTheme.colorScheme.error,
+                        ),
+                    ) {
+                        Text("Reset Workspace")
+                    }
+                }
+            }
+        }
+
+        Spacer(Modifier.height(16.dp))
+        SettingsToggleRow(
+            title = "Enable Linux Desktop",
+            subtitle = "Expose the linux_desktop tool to agents",
+            checked = settings.linuxDesktopEnabled,
+            onCheckedChange = { viewModel.updateLinuxDesktopEnabled(it) },
+            contentDescription = "Enable Linux Desktop",
+        )
+        Spacer(Modifier.height(4.dp))
+        Text(
+            text = "The desktop workspace lives in app-private storage outside the Linux sandbox home and is never " +
+                "mounted into sandbox_execute or the Account Sandbox. Resetting the regular Linux sandbox removes " +
+                "the XFCE packages too.",
+            style = MaterialTheme.typography.bodySmall,
+            color = MaterialTheme.colorScheme.onSurfaceVariant,
+        )
+        if (state is LinuxDesktopState.NotInstalled) {
+            Spacer(Modifier.height(8.dp))
+            Text(
+                text = "The regular Linux Sandbox must be installed first; this installer prepares it automatically.",
+                style = MaterialTheme.typography.bodySmall,
+                color = MaterialTheme.colorScheme.onSurfaceVariant,
+            )
         }
     }
 }

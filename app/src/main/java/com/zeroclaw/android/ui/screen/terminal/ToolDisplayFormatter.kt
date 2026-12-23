@@ -36,6 +36,8 @@ internal object ToolDisplayFormatter {
         "workflow_folder_write" to "wf-write",
 
         // Device
+        "routine_manager" to "routine",
+        "ask_user" to "ask",
 
 
         // Memory

@@ -343,8 +343,6 @@ private class TestSettingsRepository : SettingsRepository {
 
     override suspend fun setGatewayAllowPublicBind(allowed: Boolean) { /* no-op */ }
 
-    override suspend fun setGatewayWebDistDir(dir: String) { /* no-op */ }
-
     override suspend fun setGatewayPairedTokens(tokens: String) { /* no-op */ }
 
     override suspend fun setGatewayPairRateLimit(limit: Int) { /* no-op */ }
@@ -380,6 +378,7 @@ private class TestSettingsRepository : SettingsRepository {
     override suspend fun setMemoryKeywordWeight(weight: Float) { /* no-op */ }
 
     override suspend fun setComposioEnabled(enabled: Boolean) { /* no-op */ }
+    override suspend fun setComposioAccountConnected(connected: Boolean) { /* no-op */ }
 
     override suspend fun setComposioApiKey(key: String) { /* no-op */ }
 
@@ -546,11 +545,23 @@ private class TestSettingsRepository : SettingsRepository {
 
     override suspend fun setTermuxPreApprovedPatterns(patterns: String) { /* no-op */ }
 
+    override suspend fun setProotBrowserEnabled(enabled: Boolean) { /* no-op */ }
+
+    override suspend fun setAccountSandboxEnabled(enabled: Boolean) { /* no-op */ }
+
+    override suspend fun setAccountSandboxAllowedDomains(domains: String) { /* no-op */ }
+
+    override suspend fun setAccountSandboxMaxActionsPerHour(max: Int) { /* no-op */ }
+
+    override suspend fun setLinuxDesktopEnabled(enabled: Boolean) { /* no-op */ }
+
     override suspend fun setMcpEnabled(enabled: Boolean) { /* no-op */ }
 
     override suspend fun setMcpDeferredLoading(enabled: Boolean) { /* no-op */ }
 
     override suspend fun setMcpServersJson(json: String) { /* no-op */ }
+
+    override suspend fun setProactiveRoutinesEnabled(enabled: Boolean) { /* no-op */ }
 }
 
 /**

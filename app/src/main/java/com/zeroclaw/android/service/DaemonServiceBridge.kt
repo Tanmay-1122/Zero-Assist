@@ -24,7 +24,7 @@ import com.zeroclaw.ffi.getProviderRoutingStatus
 import com.zeroclaw.ffi.getStatus
 import com.zeroclaw.ffi.scaffoldWorkspace
 import com.zeroclaw.ffi.sendMessage
-import com.zeroclaw.ffi.sendPlannerCompletion as ffiSendPlannerCompletion
+import com.zeroclaw.ffi.sendPlannerCompletionWithSystem as ffiSendPlannerCompletionWithSystem
 import com.zeroclaw.ffi.startDaemon
 import com.zeroclaw.ffi.stopDaemon
 import com.zeroclaw.ffi.swapProvider
@@ -498,18 +498,31 @@ class DaemonServiceBridge(
      * @throws FfiException if the native layer reports an error.
      */
     @Throws(FfiException::class)
-    suspend fun sendPlannerCompletion(prompt: String): String {
+    suspend fun sendPlannerCompletion(
+        systemPrompt: String,
+        prompt: String,
+        timeoutMs: Long = 0L,
+    ): String {
         val startTime = System.currentTimeMillis()
+        val effectiveTimeoutMs = timeoutMs.coerceAtLeast(0L)
         return try {
-            val result = withContext(ioDispatcher) { ffiSendPlannerCompletion(prompt) }
+            val result = withContext(ioDispatcher) {
+                ffiSendPlannerCompletionWithSystem(
+                    systemPrompt,
+                    prompt,
+                    effectiveTimeoutMs.toULong(),
+                )
+            }
             val duration = System.currentTimeMillis() - startTime
             Log.d(TAG, "FFI sendPlannerCompletion() completed in ${duration}ms")
             result
         } catch (e: FfiException) {
             val duration = System.currentTimeMillis() - startTime
-            Log.w(TAG, "FFI sendPlannerCompletion() failed after ${duration}ms")
             val detail = e.errorDetail()
-            handleDaemonUnavailable(detail)
+            Log.w(TAG, "FFI sendPlannerCompletion() failed after ${duration}ms: $detail")
+            if (!detail.contains("timed out", ignoreCase = true)) {
+                handleDaemonUnavailable(detail)
+            }
             if (detail.contains(ALL_PROVIDERS_EXHAUSTED_MESSAGE, ignoreCase = true) ||
                 detail.contains("All providers/models failed", ignoreCase = true)
             ) {

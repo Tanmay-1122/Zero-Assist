@@ -37,6 +37,7 @@ import androidx.compose.ui.graphics.graphicsLayer
 import androidx.compose.ui.unit.dp
 import com.zeroclaw.android.model.AgentStatus
 import com.zeroclaw.android.ui.theme.AppSuccess
+import com.zeroclaw.android.util.LocalPowerSaveMode
 import kotlinx.coroutines.delay
 
 @Composable
@@ -44,6 +45,7 @@ fun AgentStatusDot(
     status: AgentStatus,
     modifier: Modifier = Modifier,
 ) {
+    val isPowerSave = LocalPowerSaveMode.current
     var doneHasFaded by remember { mutableStateOf(false) }
 
     LaunchedEffect(status) {
@@ -61,7 +63,7 @@ fun AgentStatusDot(
         }
     val animatedColor by animateColorAsState(
         targetValue = baseColor,
-        animationSpec = tween(durationMillis = 500),
+        animationSpec = if (isPowerSave) tween(0) else tween(durationMillis = 500),
         label = "agent-status-color",
     )
 
@@ -81,8 +83,18 @@ private fun AnimatedStatusDot(
     color: Color,
     modifier: Modifier = Modifier,
 ) {
+    // In power-save mode render a static dot: no infinite pulse, blink, or shake.
+    if (LocalPowerSaveMode.current) {
+        Box(
+            modifier = modifier
+                .size(10.dp)
+                .clip(CircleShape)
+                .background(color),
+        )
+        return
+    }
+
     val isPulsing = status == AgentStatus.THINKING || status == AgentStatus.DELEGATING
-    val isBlinking = status == AgentStatus.WAITING
     val isShaking = status == AgentStatus.ERROR
 
     val pulseScale by animateFloatAsState(
@@ -97,55 +109,30 @@ private fun AnimatedStatusDot(
         },
         label = "pulse-scale",
     )
-    val pulseAlpha by animateFloatAsState(
-        targetValue = if (isPulsing) 1f else 1f,
-        animationSpec = if (isPulsing) {
-            infiniteRepeatable(
-                animation = tween(durationMillis = 900, easing = FastOutSlowInEasing),
-                repeatMode = RepeatMode.Reverse,
-            )
+    val shakeOffset =
+        if (!isShaking) {
+            0f
         } else {
-            tween<Float>(1)
-        },
-        label = "pulse-alpha",
-    )
-    val blinkAlpha by animateFloatAsState(
-        targetValue = if (isBlinking) 1f else 1f,
-        animationSpec = if (isBlinking) {
-            infiniteRepeatable(
-                animation = tween(durationMillis = 700, easing = LinearEasing),
-                repeatMode = RepeatMode.Reverse,
+            val shakeTransition = rememberInfiniteTransition(label = "agent-status-shake")
+            val offset by shakeTransition.animateFloat(
+                initialValue = 0f,
+                targetValue = 0f,
+                animationSpec = infiniteRepeatable(
+                    animation = keyframes {
+                        durationMillis = 420
+                        0f at 0
+                        -3f at 70
+                        3f at 140
+                        -2f at 210
+                        2f at 280
+                        0f at 420
+                    },
+                    repeatMode = RepeatMode.Restart,
+                ),
+                label = "shake-offset",
             )
-        } else {
-            tween<Float>(1)
-        },
-        label = "blink-alpha",
-    )
-    val shakeTransition = rememberInfiniteTransition(label = "agent-status-shake")
-    val shakeOffset by shakeTransition.animateFloat(
-        initialValue = 0f,
-        targetValue = 0f,
-        animationSpec = if (isShaking) {
-            infiniteRepeatable(
-                animation = keyframes {
-                    durationMillis = 420
-                    0f at 0
-                    -3f at 70
-                    3f at 140
-                    -2f at 210
-                    2f at 280
-                    0f at 420
-                },
-                repeatMode = RepeatMode.Restart,
-            )
-        } else {
-            infiniteRepeatable(
-                animation = tween<Float>(1),
-                repeatMode = RepeatMode.Restart,
-            )
-        },
-        label = "shake-offset",
-    )
+            offset
+        }
 
     val dotModifier =
         modifier
@@ -153,12 +140,6 @@ private fun AnimatedStatusDot(
             .graphicsLayer {
                 scaleX = pulseScale
                 scaleY = pulseScale
-                alpha =
-                    when (status) {
-                        AgentStatus.THINKING, AgentStatus.DELEGATING -> pulseAlpha
-                        AgentStatus.WAITING -> blinkAlpha
-                        else -> 1f
-                    }
                 translationX = if (isShaking) shakeOffset else 0f
             }
             .clip(CircleShape)
@@ -171,6 +152,13 @@ private fun AnimatedStatusDot(
 private fun ExecutingStatusIndicator(
     modifier: Modifier = Modifier,
 ) {
+    val color = agentStatusColor(AgentStatus.EXECUTING)
+    // In power-save mode keep the ring static instead of starting an infinite spin.
+    if (LocalPowerSaveMode.current) {
+        ExecutingRing(rotation = 0f, color = color, modifier = modifier)
+        return
+    }
+
     val rotationTransition = rememberInfiniteTransition(label = "executing-rotation")
     val rotation by rotationTransition.animateFloat(
         initialValue = 0f,
@@ -181,8 +169,15 @@ private fun ExecutingStatusIndicator(
         ),
         label = "executing-rotation-value",
     )
-    val color = agentStatusColor(AgentStatus.EXECUTING)
+    ExecutingRing(rotation = rotation, color = color, modifier = modifier)
+}
 
+@Composable
+private fun ExecutingRing(
+    rotation: Float,
+    color: Color,
+    modifier: Modifier = Modifier,
+) {
     Canvas(
         modifier =
             modifier

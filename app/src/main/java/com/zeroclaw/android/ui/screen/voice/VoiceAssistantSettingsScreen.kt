@@ -6,14 +6,14 @@
 
 package com.zeroclaw.android.ui.screen.voice
 
-import android.Manifest
 import android.content.Context
 import android.content.Intent
-import android.content.pm.PackageManager
 import android.net.Uri
 import android.provider.OpenableColumns
+import android.provider.Settings
 import androidx.activity.compose.rememberLauncherForActivityResult
 import androidx.activity.result.contract.ActivityResultContracts
+import androidx.compose.foundation.clickable
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Column
 import androidx.compose.foundation.layout.Row
@@ -21,6 +21,7 @@ import androidx.compose.foundation.layout.Spacer
 import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.height
+import androidx.compose.foundation.layout.heightIn
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.size
 import androidx.compose.foundation.rememberScrollState
@@ -28,44 +29,65 @@ import androidx.compose.foundation.verticalScroll
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.automirrored.filled.VolumeUp
+import androidx.compose.material.icons.automirrored.outlined.OpenInNew
 import androidx.compose.material.icons.filled.CheckCircle
 import androidx.compose.material.icons.filled.Delete
+import androidx.compose.material.icons.filled.ExpandLess
+import androidx.compose.material.icons.filled.ExpandMore
+import androidx.compose.material.icons.filled.Mic
 import androidx.compose.material.icons.filled.PlayArrow
 import androidx.compose.material.icons.filled.RadioButtonUnchecked
+import androidx.compose.material.icons.filled.Stop
 import androidx.compose.material.icons.outlined.CloudDownload
 import androidx.compose.material.icons.outlined.FileUpload
+import androidx.compose.material.icons.outlined.GraphicEq
+import androidx.compose.material.icons.outlined.Insights
+import androidx.compose.material.icons.outlined.Layers
 import androidx.compose.material.icons.outlined.Settings
 import androidx.compose.material3.Button
+import androidx.compose.material3.ButtonDefaults
 import androidx.compose.material3.Card
 import androidx.compose.material3.CardDefaults
 import androidx.compose.material3.Icon
+import androidx.compose.material3.IconButton
+import androidx.compose.material3.ListItem
 import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.OutlinedButton
-import androidx.compose.material3.Switch
 import androidx.compose.material3.Text
 import androidx.compose.material3.TextButton
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.getValue
+import androidx.compose.runtime.mutableStateOf
+import androidx.compose.runtime.remember
+import androidx.compose.runtime.saveable.rememberSaveable
+import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
+import androidx.compose.ui.graphics.vector.ImageVector
 import androidx.compose.ui.platform.LocalContext
+import androidx.compose.ui.semantics.Role
+import androidx.compose.ui.semantics.semantics
+import androidx.compose.ui.semantics.stateDescription
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.Dp
 import androidx.compose.ui.unit.dp
+import androidx.lifecycle.compose.LifecycleResumeEffect
 import androidx.lifecycle.compose.collectAsStateWithLifecycle
+import com.zeroclaw.android.ZeroClawApplication
 import com.zeroclaw.android.ui.theme.ZeroAssistSpacing
 import com.zeroclaw.android.model.VoiceImportState
 import com.zeroclaw.android.model.VoiceModel
 import com.zeroclaw.android.model.VoiceModelStatus
 import com.zeroclaw.android.model.VoicePreviewState
 import com.zeroclaw.android.service.DefaultAssistantSettingsLauncher
+import com.zeroclaw.android.service.LocalSpeechEngineStatus
+import com.zeroclaw.android.service.LocalVoiceCatalogRepository
 import com.zeroclaw.android.service.VoicePackageImportFile
 import com.zeroclaw.android.service.VoicePerformanceMode
 import com.zeroclaw.android.service.VoiceTurnBenchmarkStatus
 import com.zeroclaw.android.service.VoiceTurnTraceSnapshot
-import com.zeroclaw.android.ui.component.SectionHeader
 
 @Composable
 fun VoiceAssistantSettingsScreen(
@@ -79,19 +101,10 @@ fun VoiceAssistantSettingsScreen(
     val uiState by viewModel.uiState.collectAsStateWithLifecycle()
     val previewState by viewModel.previewState.collectAsStateWithLifecycle()
     val importState by viewModel.importState.collectAsStateWithLifecycle()
-    val voiceDiagnostics by viewModel.voiceDiagnostics.collectAsStateWithLifecycle()
     val voicePerformanceMode by viewModel.voicePerformanceMode.collectAsStateWithLifecycle()
     LaunchedEffect(viewModel) {
         viewModel.activateVoiceSettingsStatus()
     }
-    val wakeupMicrophonePermissionLauncher =
-        rememberLauncherForActivityResult(ActivityResultContracts.RequestPermission()) { granted ->
-            if (granted) {
-                viewModel.setWakeupEnabled(true)
-            } else {
-                viewModel.microphonePermissionDenied()
-            }
-        }
     val importVoiceLauncher =
         rememberLauncherForActivityResult(ActivityResultContracts.OpenMultipleDocuments()) { uris: List<Uri> ->
             if (uris.isEmpty()) return@rememberLauncherForActivityResult
@@ -122,60 +135,148 @@ fun VoiceAssistantSettingsScreen(
         verticalArrangement = Arrangement.spacedBy(ZeroAssistSpacing.Medium),
     ) {
         Spacer(modifier = Modifier.height(8.dp))
-        SectionHeader(title = "Voice Assistant")
-
-        VoiceModeCard(
-            hasSelectedVoice = uiState.selectedVoice != null,
-            wakeupEnabled = uiState.wakeupEnabled,
-            wakeupAvailable = uiState.wakeupAvailable,
-            wakeupStatusMessage = uiState.wakeupStatusMessage,
-            onOpenAssistantSettings = {
-                DefaultAssistantSettingsLauncher.open(context)
-            },
-            onWakeupChanged = { enabled ->
-                if (
-                    enabled &&
-                    context.checkSelfPermission(Manifest.permission.RECORD_AUDIO) !=
-                    PackageManager.PERMISSION_GRANTED
-                ) {
-                    wakeupMicrophonePermissionLauncher.launch(Manifest.permission.RECORD_AUDIO)
-                } else {
-                    viewModel.setWakeupEnabled(enabled)
-                }
-            },
-        )
-        VoicePerformanceCard(
-            selectedMode = voicePerformanceMode,
-            onModeSelected = viewModel::setVoicePerformanceMode,
-        )
-        PreviewStateText(previewState = previewState)
-
-        SectionHeader(title = "Voice Diagnostics")
-        VoiceDiagnosticsCard(
-            turns = voiceDiagnostics,
-            onClear = viewModel::clearVoiceDiagnostics,
-        )
-
-        SectionHeader(title = "English Voices")
-        voices.forEach { voice ->
-            VoiceModelCard(
-                voice = voice,
-                selected = voice.id == selectedVoiceId,
-                previewState = previewState,
-                onDownload = { viewModel.downloadVoice(voice.id) },
-                onSelect = { viewModel.selectVoice(voice.id) },
-                onPreview = { viewModel.previewVoice(voice.id) },
-                onDelete = { viewModel.deleteVoice(voice.id) },
-            )
+        Button(
+            onClick = viewModel::openAssistant,
+            modifier = Modifier.fillMaxWidth().heightIn(min = 52.dp),
+            colors = ButtonDefaults.buttonColors(
+                containerColor = MaterialTheme.colorScheme.onBackground,
+                contentColor = MaterialTheme.colorScheme.background,
+            ),
+        ) {
+            Icon(Icons.Default.Mic, contentDescription = null, modifier = Modifier.size(20.dp))
+            Spacer(Modifier.size(8.dp))
+            Text("Open assistant")
         }
+        VoiceOverlaySettings()
+        WakeProfileCard(
+            detector = (context.applicationContext as ZeroClawApplication).voiceWakeupDetector,
+            enabled = uiState.wakeupEnabled,
+            onEnabled = viewModel::setWakeupEnabled,
+        )
+        Card(
+            shape = RoundedCornerShape(12.dp),
+            colors = CardDefaults.cardColors(containerColor = MaterialTheme.colorScheme.surface),
+        ) {
+            VoiceSettingsSection(
+                icon = Icons.AutoMirrored.Filled.VolumeUp,
+                title = "Assistant voice",
+                summary = uiState.selectedVoice?.displayName ?: "Text only · Choose a voice for spoken replies",
+            ) {
+                val app = context.applicationContext as ZeroClawApplication
+                val phoneStatus by app.phoneSpeechDriver.status.collectAsStateWithLifecycle()
+                when (phoneStatus) {
+                    LocalSpeechEngineStatus.Initializing -> Text("Checking for offline phone voices…")
+                    LocalSpeechEngineStatus.Ready -> Unit
+                    else -> Text("No offline English phone voice available. Choose a local voice below.")
+                }
+                if (selectedVoiceId != null) {
+                    TextButton(onClick = viewModel::selectTextOnly) { Text("Use text only") }
+                }
+                PreviewStateText(previewState = previewState)
+                voices.forEach { voice ->
+                    VoiceModelCard(
+                        voice = voice,
+                        selected = voice.id == selectedVoiceId,
+                        previewState = previewState,
+                        onDownload = { viewModel.downloadVoice(voice.id) },
+                        onSelect = { viewModel.selectVoice(voice.id) },
+                        onPreview = {
+                            if ((previewState as? VoicePreviewState.Speaking)?.voiceId == voice.id) {
+                                viewModel.stopPreview()
+                            } else {
+                                viewModel.previewVoice(voice.id)
+                            }
+                        },
+                        onDelete = { viewModel.deleteVoice(voice.id) },
+                    )
+                }
+                ImportVoiceCard(
+                    importState = importState,
+                    onImport = { importVoiceLauncher.launch(arrayOf("*/*")) },
+                )
+            }
+            VoiceSettingsSection(
+                icon = Icons.Outlined.GraphicEq,
+                title = "Speech mode",
+                summary = "${voicePerformanceMode.displayLabel()} · ${voicePerformanceMode.summaryText()}",
+            ) {
+                VoicePerformanceCard(voicePerformanceMode, viewModel::setVoicePerformanceMode)
+            }
+            ListItem(
+                headlineContent = { Text("Default assistant") },
+                leadingContent = { Icon(Icons.Outlined.Settings, contentDescription = null) },
+                trailingContent = { Icon(Icons.AutoMirrored.Outlined.OpenInNew, contentDescription = null) },
+                modifier = Modifier.clickable(role = Role.Button) { DefaultAssistantSettingsLauncher.open(context) },
+            )
+            VoiceSettingsSection(icon = Icons.Outlined.Insights, title = "Voice diagnostics") {
+                val turns by viewModel.voiceDiagnostics.collectAsStateWithLifecycle()
+                VoiceDiagnosticsCard(turns, viewModel::clearVoiceDiagnostics)
+            }
+        }
+        Spacer(modifier = Modifier.height(24.dp))
+    }
+}
 
-        ImportVoiceCard(
-            importState = importState,
-            onImport = {
-                importVoiceLauncher.launch(arrayOf("*/*"))
+@Composable
+internal fun VoiceOverlaySettings() {
+    val context = LocalContext.current
+    var allowed by remember { mutableStateOf(false) }
+    var unavailable by remember { mutableStateOf(false) }
+    LifecycleResumeEffect(context) {
+        allowed = Settings.canDrawOverlays(context)
+        onPauseOrDispose {}
+    }
+    Card(
+        shape = RoundedCornerShape(12.dp),
+        colors = CardDefaults.cardColors(containerColor = MaterialTheme.colorScheme.surface),
+    ) {
+        ListItem(
+            headlineContent = { Text("Display over other apps") },
+            supportingContent = {
+                Text(
+                    when {
+                        unavailable -> "Open Android Settings → Special app access → Display over other apps → Zero-Assist."
+                        allowed -> "Allowed. With hands-free wake-up on, the assistant appears above other apps while unlocked."
+                        else -> "Allow Zero-Assist to show the voice panel over other apps. Otherwise, tap the notification to review."
+                    },
+                )
+            },
+            leadingContent = { Icon(Icons.Outlined.Layers, contentDescription = null) },
+            trailingContent = { Icon(Icons.AutoMirrored.Outlined.OpenInNew, contentDescription = null) },
+            modifier = Modifier.clickable(role = Role.Button) {
+                val intent = Intent(Settings.ACTION_MANAGE_OVERLAY_PERMISSION, Uri.parse("package:${context.packageName}"))
+                unavailable = runCatching { context.startActivity(intent) }
+                    .recoverCatching { context.startActivity(Intent(Settings.ACTION_MANAGE_OVERLAY_PERMISSION)) }
+                    .isFailure
             },
         )
-        Spacer(modifier = Modifier.height(24.dp))
+    }
+}
+
+@Composable
+private fun VoiceSettingsSection(
+    icon: ImageVector,
+    title: String,
+    summary: String? = null,
+    content: @Composable () -> Unit,
+) {
+    var expanded by rememberSaveable { mutableStateOf(false) }
+    ListItem(
+        headlineContent = { Text(title) },
+        supportingContent = summary?.let { { Text(it) } },
+        leadingContent = { Icon(icon, contentDescription = null) },
+        trailingContent = {
+            Icon(if (expanded) Icons.Filled.ExpandLess else Icons.Filled.ExpandMore, contentDescription = null)
+        },
+        modifier = Modifier
+            .semantics { stateDescription = if (expanded) "Expanded" else "Collapsed" }
+            .clickable(role = Role.Button) { expanded = !expanded },
+    )
+    if (expanded) {
+        Column(
+            Modifier.padding(horizontal = 10.dp, vertical = 6.dp),
+            verticalArrangement = Arrangement.spacedBy(8.dp),
+        ) { content() }
     }
 }
 
@@ -198,23 +299,6 @@ private fun VoicePerformanceCard(
             modifier = Modifier.padding(ZeroAssistSpacing.Large),
             verticalArrangement = Arrangement.spacedBy(ZeroAssistSpacing.Medium),
         ) {
-            Row(
-                modifier = Modifier.fillMaxWidth(),
-                verticalAlignment = Alignment.CenterVertically,
-            ) {
-                Column(modifier = Modifier.weight(1f)) {
-                    Text(
-                        text = "Speech mode",
-                        style = MaterialTheme.typography.titleMedium,
-                        fontWeight = FontWeight.SemiBold,
-                    )
-                    Text(
-                        text = selectedMode.summaryText(),
-                        style = MaterialTheme.typography.bodySmall,
-                        color = MaterialTheme.colorScheme.onSurfaceVariant,
-                    )
-                }
-            }
             modeRows.forEach { modes ->
                 Row(
                     modifier = Modifier.fillMaxWidth(),
@@ -374,89 +458,6 @@ private fun VoiceTurnSummary(turn: VoiceTurnTraceSnapshot) {
 }
 
 @Composable
-private fun VoiceModeCard(
-    hasSelectedVoice: Boolean,
-    wakeupEnabled: Boolean,
-    wakeupAvailable: Boolean,
-    wakeupStatusMessage: String,
-    onOpenAssistantSettings: () -> Unit,
-    onWakeupChanged: (Boolean) -> Unit,
-) {
-    Card(
-        shape = RoundedCornerShape(8.dp),
-        colors = CardDefaults.cardColors(containerColor = MaterialTheme.colorScheme.surface),
-        modifier = Modifier.fillMaxWidth(),
-    ) {
-        Column(
-            modifier = Modifier.padding(ZeroAssistSpacing.Large),
-            verticalArrangement = Arrangement.spacedBy(ZeroAssistSpacing.Medium),
-        ) {
-            Row(verticalAlignment = Alignment.CenterVertically) {
-                Icon(
-                    imageVector = Icons.AutoMirrored.Filled.VolumeUp,
-                    contentDescription = null,
-                    tint = MaterialTheme.colorScheme.primary,
-                    modifier = Modifier.size(24.dp),
-                )
-                Column(
-                    modifier =
-                        Modifier
-                            .weight(1f)
-                            .padding(start = ZeroAssistSpacing.Medium),
-                ) {
-                    Text(
-                        text = if (hasSelectedVoice) "Local voice ready" else "No voice selected",
-                        style = MaterialTheme.typography.titleMedium,
-                        fontWeight = FontWeight.SemiBold,
-                    )
-                    Text(
-                        text = "Voice playback assets stay on this phone.",
-                        style = MaterialTheme.typography.bodySmall,
-                        color = MaterialTheme.colorScheme.onSurfaceVariant,
-                    )
-                }
-            }
-
-            Row(
-                modifier = Modifier.fillMaxWidth(),
-                verticalAlignment = Alignment.CenterVertically,
-            ) {
-                Column(modifier = Modifier.weight(1f)) {
-                    Text(
-                        text = if (wakeupEnabled) "Wake-word requested" else "Wake word off",
-                        style = MaterialTheme.typography.bodyLarge,
-                    )
-                    Text(
-                        text = wakeupStatusMessage,
-                        style = MaterialTheme.typography.bodySmall,
-                        color =
-                            if (wakeupAvailable) {
-                                MaterialTheme.colorScheme.onSurfaceVariant
-                            } else {
-                                MaterialTheme.colorScheme.error
-                            },
-                    )
-                }
-                Switch(
-                    checked = wakeupEnabled,
-                    onCheckedChange = onWakeupChanged,
-                    enabled = true,
-                )
-            }
-            OutlinedButton(onClick = onOpenAssistantSettings) {
-                Icon(
-                    imageVector = Icons.Outlined.Settings,
-                    contentDescription = null,
-                    modifier = Modifier.size(18.dp),
-                )
-                Spacer(modifier = Modifier.size(8.dp))
-                Text("Default assistant")
-            }
-        }
-    }
-}
-
-@Composable
 private fun VoiceModelCard(
     voice: VoiceModel,
     selected: Boolean,
@@ -466,6 +467,7 @@ private fun VoiceModelCard(
     onPreview: () -> Unit,
     onDelete: () -> Unit,
 ) {
+    val phoneVoice = voice.id == LocalVoiceCatalogRepository.PHONE_VOICE_ID
     Card(
         shape = RoundedCornerShape(8.dp),
         colors = CardDefaults.cardColors(containerColor = MaterialTheme.colorScheme.surfaceVariant),
@@ -504,7 +506,8 @@ private fun VoiceModelCard(
                         fontWeight = FontWeight.SemiBold,
                     )
                     Text(
-                        text = "${voice.toneLabel} | ${voice.localeTag} | ${formatSize(voice.sizeBytes)}",
+                        text = if (phoneVoice) "Offline · ${voice.localeTag}" else
+                            "${voice.toneLabel} | ${voice.localeTag} | ${formatSize(voice.sizeBytes)}",
                         style = MaterialTheme.typography.bodySmall,
                         color = MaterialTheme.colorScheme.onSurfaceVariant,
                     )
@@ -531,23 +534,9 @@ private fun VoiceModelCard(
                 horizontalArrangement = Arrangement.spacedBy(ZeroAssistSpacing.Small),
                 verticalAlignment = Alignment.CenterVertically,
             ) {
-                val isInstalled = voice.status == VoiceModelStatus.Installed
                 val isSpeaking =
                     previewState is VoicePreviewState.Speaking &&
                         previewState.voiceId == voice.id
-                OutlinedButton(
-                    onClick = onPreview,
-                    enabled = isInstalled && !isSpeaking,
-                ) {
-                    Icon(
-                        imageVector = Icons.Filled.PlayArrow,
-                        contentDescription = null,
-                        modifier = Modifier.size(18.dp),
-                    )
-                    Spacer(modifier = Modifier.size(8.dp))
-                    Text(if (isSpeaking) "Playing" else "Preview")
-                }
-
                 when (voice.status) {
                     VoiceModelStatus.AvailableForDownload,
                     is VoiceModelStatus.Failed -> {
@@ -570,20 +559,26 @@ private fun VoiceModelCard(
                         }
                     }
                     VoiceModelStatus.Installed -> {
+                        IconButton(onClick = onPreview) {
+                            Icon(
+                                if (isSpeaking) Icons.Filled.Stop else Icons.Filled.PlayArrow,
+                                contentDescription = if (isSpeaking) "Stop preview" else "Preview ${voice.displayName}",
+                            )
+                        }
                         TextButton(
                             onClick = onSelect,
                             enabled = !selected,
                         ) {
                             Text(if (selected) "Selected" else "Select")
                         }
-                        OutlinedButton(onClick = onDelete) {
-                            Icon(
-                                imageVector = Icons.Filled.Delete,
-                                contentDescription = null,
-                                modifier = Modifier.size(18.dp),
-                            )
-                            Spacer(modifier = Modifier.size(8.dp))
-                            Text("Delete")
+                        Spacer(Modifier.weight(1f))
+                        if (!phoneVoice) {
+                            IconButton(onClick = onDelete) {
+                                Icon(
+                                    imageVector = Icons.Filled.Delete,
+                                    contentDescription = "Delete ${voice.displayName}",
+                                )
+                            }
                         }
                     }
                 }

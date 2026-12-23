@@ -17,6 +17,7 @@ import com.zeroclaw.ffi.sessionDestroy
 import com.zeroclaw.ffi.sessionHistory
 import com.zeroclaw.ffi.sessionSeed
 import com.zeroclaw.ffi.sessionSend
+import com.zeroclaw.android.service.askuser.AskUserCoordinator
 import com.zeroclaw.ffi.sessionStart
 import com.zeroclaw.ffi.sessionStartCustom
 
@@ -70,22 +71,37 @@ open class ConversationSessionBridge {
         mimeTypes: List<String>,
         listener: ConversationSessionListener,
     ) {
-        sessionSend(
-            message = message,
-            imageData = imageData,
-            mimeTypes = mimeTypes,
-            listener = listener.toFfi(),
-        )
+        val turnId = AskUserCoordinator.beginTurn()
+        try {
+            sessionSend(
+                message = message,
+                imageData = imageData,
+                mimeTypes = mimeTypes,
+                listener = listener.toFfi(),
+            )
+        } finally {
+            AskUserCoordinator.endTurn(turnId)
+        }
     }
 
     open fun cancel() {
+        // Signal native cancellation BEFORE releasing any pending ask_user
+        // callback: the Rust tool is blocked inside a Kotlin callback, so the
+        // agent loop can only observe the cancel token once the callback
+        // returns. Cancelling the token first guarantees the loop takes the
+        // Cancelled branch instead of feeding the tool result back to the model.
         sessionCancel()
+        AskUserCoordinator.cancelPending()
         sessionActive = false
     }
 
     open fun clear() {
-        sessionClear()
-        sessionActive = false
+        try {
+            sessionClear()
+        } finally {
+            AskUserCoordinator.cancelPending()
+            sessionActive = false
+        }
     }
 
     open fun history(): List<ConversationSeedMessage> =
@@ -97,8 +113,12 @@ open class ConversationSessionBridge {
         }
 
     open fun destroy() {
-        sessionDestroy()
-        sessionActive = false
+        try {
+            sessionDestroy()
+        } finally {
+            AskUserCoordinator.cancelPending()
+            sessionActive = false
+        }
     }
 
     open fun evalReplExpression(expression: String): String = evalRepl(expression)

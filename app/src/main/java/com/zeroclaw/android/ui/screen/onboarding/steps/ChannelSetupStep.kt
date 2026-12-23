@@ -8,11 +8,13 @@ package com.zeroclaw.android.ui.screen.onboarding.steps
 
 import androidx.compose.foundation.BorderStroke
 import androidx.compose.foundation.layout.Column
+import androidx.compose.foundation.layout.Row
 import androidx.compose.foundation.layout.Spacer
 import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.height
 import androidx.compose.foundation.layout.imePadding
 import androidx.compose.foundation.layout.padding
+import androidx.compose.foundation.layout.width
 import androidx.compose.foundation.rememberScrollState
 import androidx.compose.foundation.text.KeyboardOptions
 import androidx.compose.foundation.verticalScroll
@@ -22,12 +24,14 @@ import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.OutlinedTextField
 import androidx.compose.material3.Text
 import androidx.compose.runtime.Composable
+import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.text.input.KeyboardType
 import androidx.compose.ui.text.input.PasswordVisualTransformation
 import androidx.compose.ui.unit.dp
 import com.zeroclaw.android.model.ChannelType
 import com.zeroclaw.android.model.FieldInputType
+import com.zeroclaw.android.ui.component.ChannelIcon
 
 /** Standard spacing between form fields. */
 private const val FIELD_SPACING_DP = 12
@@ -43,6 +47,12 @@ private const val CARD_SPACING_DP = 8
 
 /** Border width for selected card. */
 private const val SELECTED_BORDER_WIDTH_DP = 2
+
+/** Size of the channel logo shown on each channel card. */
+private const val CHANNEL_ICON_SIZE_DP = 28
+
+/** Spacing between the channel logo and its display name. */
+private const val CHANNEL_ICON_SPACING_DP = 10
 
 /**
  * Onboarding step for optional channel configuration.
@@ -103,11 +113,20 @@ fun ChannelSetupStep(
                     },
                 modifier = Modifier.fillMaxWidth(),
             ) {
-                Text(
-                    text = type.displayName,
-                    style = MaterialTheme.typography.titleSmall,
+                Row(
+                    verticalAlignment = Alignment.CenterVertically,
                     modifier = Modifier.padding(CARD_PADDING_DP.dp),
-                )
+                ) {
+                    ChannelIcon(
+                        type = type,
+                        size = CHANNEL_ICON_SIZE_DP.dp,
+                    )
+                    Spacer(modifier = Modifier.width(CHANNEL_ICON_SPACING_DP.dp))
+                    Text(
+                        text = type.displayName,
+                        style = MaterialTheme.typography.titleSmall,
+                    )
+                }
             }
 
             if (isSelected) {

@@ -23,8 +23,8 @@ import kotlinx.serialization.json.Json
 /**
  * Catalog for offline assistant voices.
  *
- * The repository deliberately ships with no installed voice. Voice assets are
- * expected to be downloaded or imported before the assistant can speak.
+ * The phone's offline voice is offered after Android reports it is installed.
+ * Discovery never changes a user's choice of playback voice or text-only replies.
  */
 class LocalVoiceCatalogRepository(
     initialVoices: List<VoiceModel> = defaultCatalog(),
@@ -39,6 +39,30 @@ class LocalVoiceCatalogRepository(
             initialState.selectedVoiceId,
         )
     val selectedVoiceId: StateFlow<String?> = _selectedVoiceId.asStateFlow()
+
+    internal fun offerPhoneVoice(localeTag: String?) {
+        val phone = localeTag?.takeIf { it.substringBefore('-') == "en" }?.let { tag ->
+            VoiceModel(
+                id = PHONE_VOICE_ID,
+                displayName = "Phone voice",
+                toneLabel = "Offline",
+                localeTag = tag,
+                description = "Use the highest-quality offline English voice available for your region.",
+                sizeBytes = 0,
+                source = VoiceModelSource.CATALOG,
+                status = VoiceModelStatus.Installed,
+                sampleText = "Hi, I’m ready. What would you like to do?",
+                modelUri = AndroidLocalSpeechOutputDriver.ANDROID_TTS_URI_PREFIX + tag,
+            )
+        }
+        _voices.update { current -> listOfNotNull(phone) + current.filterNot { it.id == PHONE_VOICE_ID } }
+        if (phone == null && _selectedVoiceId.value == PHONE_VOICE_ID) selectTextOnly()
+    }
+
+    internal fun selectTextOnly() {
+        _selectedVoiceId.value = null
+        persist()
+    }
 
     fun selectVoice(voiceId: String): Boolean {
         val voice = _voices.value.firstOrNull { it.id == voiceId }
@@ -151,7 +175,7 @@ class LocalVoiceCatalogRepository(
     }
 
     fun importInstalledVoice(voice: VoiceModel): Boolean {
-        if (!voice.isValidImportedVoice()) {
+        if (voice.id.trim() == PHONE_VOICE_ID || !voice.isValidImportedVoice()) {
             return false
         }
         val installedVoice =
@@ -173,6 +197,7 @@ class LocalVoiceCatalogRepository(
     }
 
     fun deleteVoice(voiceId: String): VoiceModel? {
+        if (voiceId == PHONE_VOICE_ID) return null
         val existing =
             _voices.value.firstOrNull { voice ->
                 voice.id == voiceId && voice.status == VoiceModelStatus.Installed
@@ -197,7 +222,7 @@ class LocalVoiceCatalogRepository(
         if (_selectedVoiceId.value == voiceId) {
             _selectedVoiceId.value =
                 _voices.value.firstOrNull { voice ->
-                    voice.status == VoiceModelStatus.Installed && voice.isEnglish
+                    voice.id != PHONE_VOICE_ID && voice.status == VoiceModelStatus.Installed && voice.isEnglish
                 }?.id
         }
         persist()
@@ -220,6 +245,8 @@ class LocalVoiceCatalogRepository(
     }
 
     companion object {
+        internal const val PHONE_VOICE_ID = "android-offline-english"
+
         fun defaultCatalog(): List<VoiceModel> =
             listOf(
                 VoiceModel(
@@ -280,7 +307,7 @@ class LocalVoiceCatalogRepository(
                 )
             }
             val storedById = storedSnapshot.voices.associateBy { it.id }
-        val mergedCatalog =
+            val mergedCatalog =
                 defaultVoices.map { defaultVoice ->
                     storedById[defaultVoice.id]?.withCatalogDownloadMetadata(defaultVoice)
                         ?: defaultVoice
@@ -289,7 +316,13 @@ class LocalVoiceCatalogRepository(
                 storedSnapshot.voices.filter { voice ->
                     voice.source == VoiceModelSource.IMPORTED && voice.isEnglish
                 }
-            val voices = (mergedCatalog + importedVoices).distinctBy { it.id }
+            // Restore an explicit phone voice choice before the lazily initialized engine
+            // rechecks availability. Playback always requires a real, installed offline voice.
+            val phone = storedById[PHONE_VOICE_ID]?.takeIf {
+                storedSnapshot.selectedVoiceId == PHONE_VOICE_ID && it.isEnglish &&
+                    it.modelUri == AndroidLocalSpeechOutputDriver.ANDROID_TTS_URI_PREFIX + it.localeTag
+            }
+            val voices = (listOfNotNull(phone) + mergedCatalog + importedVoices).distinctBy { it.id }
             val selectedId =
                 storedSnapshot.selectedVoiceId?.takeIf { id ->
                     voices.any { voice ->

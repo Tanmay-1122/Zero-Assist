@@ -37,10 +37,17 @@ class SessionLockManager(
     /** Whether the app is currently locked and the lock gate should be displayed. */
     val isLocked: StateFlow<Boolean> = _isLocked.asStateFlow()
 
-    private var backgroundTimestamp: Long = 0L
-    private var lockEnabled: Boolean = false
-    private var pinHashSet: Boolean = false
-    private var timeoutMillis: Long = AppSettings.DEFAULT_LOCK_TIMEOUT * MILLIS_PER_MINUTE
+    @Volatile private var backgroundTimestamp: Long = 0L
+    @Volatile private var lockEnabled: Boolean = false
+    @Volatile private var pinHashSet: Boolean = false
+    /** A service window does not send onStart, so it must also enforce the background deadline. */
+    val requiresUnlock: Boolean get() = lockEnabled && pinHashSet && (_isLocked.value || timedOut())
+    @Volatile private var timeoutMillis: Long = AppSettings.DEFAULT_LOCK_TIMEOUT * MILLIS_PER_MINUTE
+
+    private fun timedOut(): Boolean {
+        val since = backgroundTimestamp
+        return since != 0L && System.currentTimeMillis() - since >= timeoutMillis
+    }
 
     init {
         scope.launch {
@@ -57,11 +64,8 @@ class SessionLockManager(
     }
 
     override fun onStart(owner: LifecycleOwner) {
-        if (backgroundTimestamp == 0L) return
-        val elapsed = System.currentTimeMillis() - backgroundTimestamp
-        if (elapsed >= timeoutMillis && lockEnabled && pinHashSet) {
-            _isLocked.value = true
-        }
+        if (timedOut() && lockEnabled && pinHashSet) _isLocked.value = true
+        backgroundTimestamp = 0L
     }
 
     /** Unlocks the app after successful authentication. */

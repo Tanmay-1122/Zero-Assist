@@ -5,6 +5,7 @@ import android.content.pm.ApplicationInfo
 import android.content.pm.PackageManager
 import android.graphics.Rect
 import android.graphics.drawable.Drawable
+import io.mockk.coEvery
 import io.mockk.every
 import io.mockk.mockk
 import io.mockk.mockkObject
@@ -262,6 +263,155 @@ class DeviceControlExecutorTest {
 
         assertEquals(1, callCount, "Done action should terminate on first call")
         assertTrue(result is DeviceControlResult.Success)
+    }
+
+    @Test
+    @DisplayName("planner OpenApp for a missing app returns APP_NOT_FOUND")
+    fun `missing app returns structured APP_NOT_FOUND`() = runTest {
+        val planner = DeviceControlPlanner {
+            PlannerDecision(DeviceAction.OpenApp("NoSuchApp", null))
+        }
+        val executor = DeviceControlExecutor(mockContext, planner, maxSteps = 5,
+            serviceProvider = { mockService })
+
+        val result = executor.execute("launch something missing")
+
+        assertTrue(result is DeviceControlResult.Failure)
+        val failure = result as DeviceControlResult.Failure
+        assertEquals(DeviceControlResult.ErrorCode.APP_NOT_FOUND, failure.errorCode)
+        assertEquals(1, failure.steps)
+        assertTrue(failure.message.contains("NoSuchApp"))
+    }
+
+    @Test
+    @DisplayName("hidden action verb inside app name routes to planner")
+    fun `action verb inside app name routes to planner`() = runTest {
+        setupMockPackageManager("Instagram", "com.instagram.android")
+        setupForegroundPackage("com.instagram.android")
+        var plannerCalled = false
+        val planner = DeviceControlPlanner {
+            plannerCalled = true
+            PlannerDecision(DeviceAction.Done("handled"))
+        }
+        val executor = DeviceControlExecutor(mockContext, planner, maxSteps = 5,
+            serviceProvider = { mockService })
+
+        executor.execute("open Instagram search for Tanmay")
+
+        assertTrue(plannerCalled)
+    }
+
+    @Test
+    @DisplayName("planner Failed action produces PLANNER_FAILED failure")
+    fun `planner failed action returns planner failure`() = runTest {
+        val planner = DeviceControlPlanner {
+            PlannerDecision(
+                action = DeviceAction.Failed("Planner failed after 3 attempts: timeout"),
+                isComplete = true,
+            )
+        }
+        val executor = DeviceControlExecutor(mockContext, planner, maxSteps = 5,
+            serviceProvider = { mockService })
+
+        val result = executor.execute("test planner failure")
+
+        assertTrue(result is DeviceControlResult.Failure)
+        val failure = result as DeviceControlResult.Failure
+        assertEquals(DeviceControlResult.ErrorCode.PLANNER_FAILED, failure.errorCode)
+        assertTrue(failure.message.contains("Planner failed"))
+    }
+
+    @Test
+    @DisplayName("screen change during planning discards stale action and replans")
+    fun `screen change during planning discards stale action`() = runTest {
+        fun node(text: String, clickable: Boolean) = UiNodeSnapshot(
+            index = 0, text = text, contentDescription = "",
+            className = "Button", viewId = "", clickable = clickable,
+            editable = false, scrollable = false, checkable = false,
+            checked = false, focused = false, focusable = true,
+            enabled = true, bounds = Rect(0, 0, 200, 100), depth = 0,
+        )
+
+        var screen = listOf(node("Subscribe", clickable = true))
+        var plannerCalls = 0
+        var staleClickExecuted = false
+        val plannedGoal = "test screen change during planning"
+
+        every { mockService.snapshot() } answers { screen }
+        every { mockService.currentPackage() } returns "com.google.android.youtube"
+        every { mockService.snapshotFingerprint() } answers {
+            ScreenFingerprint.compute(screen, "com.google.android.youtube")
+        }
+        every { mockService.clickText(any(), any()) } answers {
+            staleClickExecuted = true
+            true
+        }
+
+        val planner = DeviceControlPlanner {
+            plannerCalls++
+            if (plannerCalls == 1) {
+                // Simulate a bottom sheet/window change arriving while the
+                // planner LLM call was in flight.
+                screen = listOf(node("Subscribed", clickable = false))
+                PlannerDecision(
+                    action = DeviceAction.ClickText("Subscribe"),
+                    reasoning = "subscribe to the channel",
+                    isComplete = false,
+                )
+            } else {
+                PlannerDecision(
+                    action = DeviceAction.Done("Already subscribed"),
+                    reasoning = "goal is already complete",
+                    isComplete = true,
+                )
+            }
+        }
+        val executor = DeviceControlExecutor(
+            mockContext, planner, maxSteps = 5,
+            serviceProvider = { mockService },
+        )
+
+        val result = executor.execute(plannedGoal)
+
+        assertEquals(2, plannerCalls, "Stale decision must trigger a fresh planner call")
+        assertFalse(staleClickExecuted, "Stale action must never be executed")
+        assertTrue(result is DeviceControlResult.Success)
+    }
+
+    @Test
+    @DisplayName("accessibility service connecting late is waited for")
+    fun `late accessibility connection is awaited`() = runTest {
+        var attempts = 0
+        val planner = DeviceControlPlanner {
+            PlannerDecision(DeviceAction.Done("ok"), isComplete = true)
+        }
+        val executor = DeviceControlExecutor(mockContext, planner, maxSteps = 3,
+            serviceProvider = {
+                attempts++
+                if (attempts < 3) null else mockService
+            })
+
+        val result = executor.execute("late connect")
+
+        assertTrue(attempts >= 3)
+        assertTrue(result is DeviceControlResult.Success)
+    }
+
+    @Test
+    @DisplayName("no active window returns NO_ACTIVE_WINDOW after wait")
+    fun `null active package returns no active window failure`() = runTest {
+        every { mockService.currentPackage() } returns null
+        val planner = DeviceControlPlanner {
+            PlannerDecision(DeviceAction.Done("unused"))
+        }
+        val executor = DeviceControlExecutor(mockContext, planner, maxSteps = 3,
+            serviceProvider = { mockService })
+
+        val result = executor.execute("any goal")
+
+        assertTrue(result is DeviceControlResult.Failure)
+        val failure = result as DeviceControlResult.Failure
+        assertEquals(DeviceControlResult.ErrorCode.NO_ACTIVE_WINDOW, failure.errorCode)
     }
 
     @Test
@@ -667,7 +817,7 @@ class DeviceControlExecutorTest {
             serviceProvider = { mockService },
         )
 
-        val result = executor.execute("click Instagram")
+        val result = executor.execute("interact with Instagram")
 
         assertTrue(result is DeviceControlResult.Success)
         io.mockk.verify(exactly = 1) {
@@ -679,7 +829,7 @@ class DeviceControlExecutorTest {
     @DisplayName("awaitUiChange replaces delay in recovery path")
     fun `recovery path uses event-driven wait`() = runTest {
         val recoveryTimeouts = mutableListOf<Long>()
-        every { mockService.waitForUiChange(any(), any(), any()) } answers {
+        coEvery { mockService.waitForUiChange(any(), any(), any()) } coAnswers {
             if ((firstArg<String>()).startsWith("loop_recovery")) {
                 recoveryTimeouts.add(secondArg())
             }

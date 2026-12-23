@@ -29,7 +29,7 @@ sealed interface VoiceModelStatus {
     data class Failed(val reason: String) : VoiceModelStatus
 }
 
-/** Metadata for a voice that can be used by the local assistant popup. */
+/** Metadata for an assistant playback voice. */
 data class VoiceModel(
     val id: String,
     val displayName: String,
@@ -48,7 +48,7 @@ data class VoiceModel(
         get() = localeTag.startsWith("en", ignoreCase = true)
 }
 
-/** Runtime phase for the assistant popup. */
+/** Runtime phase for the voice assistant. */
 enum class VoiceAssistantSessionState {
     MissingVoice,
     Idle,
@@ -57,22 +57,23 @@ enum class VoiceAssistantSessionState {
     Speaking,
 }
 
-/** App-shell state consumed by the assistant popup UI. */
+/** State shared by the assistant screen and voice settings. */
 data class VoiceAssistantUiState(
-    val popupVisible: Boolean = false,
+    val assistantVisible: Boolean = false,
     val sessionState: VoiceAssistantSessionState = VoiceAssistantSessionState.MissingVoice,
     val selectedVoice: VoiceModel? = null,
     val wakeupEnabled: Boolean = false,
     val wakeupAvailable: Boolean = false,
     val wakeupStatusMessage: String = "Background wake word is unavailable until a local detector is bundled.",
-    val speechRecognitionAvailable: Boolean = true,
+    val speechRecognitionAvailable: Boolean = false,
     val speechRecognitionStatusMessage: String? = null,
     val partialTranscript: String = "",
     val lastTranscript: String = "",
     val statusMessage: String? = null,
+    val soundLevel: Float = 0f,
 ) {
     val canListen: Boolean
-        get() = selectedVoice != null && speechRecognitionAvailable
+        get() = speechRecognitionAvailable
 }
 
 /** One-shot voice command captured locally and ready for the main app pipeline. */

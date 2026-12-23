@@ -27,10 +27,7 @@ import com.zeroclaw.android.MainActivity
 import com.zeroclaw.android.ZeroClawApplication
 import com.zeroclaw.android.ui.screen.voice.VoiceAssistantStandaloneHost
 
-/**
- * Android's real Assist session. This shows only the assistant popup over the
- * current screen instead of bringing the full Zero-Assist app task forward.
- */
+/** Host for the assistant screen if support for a voice interaction service is enabled. */
 class ZeroAssistVoiceInteractionSession(
     context: Context,
 ) : VoiceInteractionSession(context),
@@ -67,6 +64,7 @@ class ZeroAssistVoiceInteractionSession(
                     onOpenVoiceSettings = {
                         context.startActivity(
                             Intent(context, MainActivity::class.java)
+                                .setAction(VoiceAssistantIntentRouter.ACTION_OPEN_VOICE_SETTINGS)
                                 .addFlags(
                                     Intent.FLAG_ACTIVITY_NEW_TASK or
                                         Intent.FLAG_ACTIVITY_SINGLE_TOP,
@@ -90,7 +88,6 @@ class ZeroAssistVoiceInteractionSession(
         showFlags: Int,
     ) {
         super.onShow(args, showFlags)
-        app.voiceAssistantLaunchRequests.requestOpen()
         if (lifecycleRegistry.currentState.isAtLeast(Lifecycle.State.STARTED)) {
             lifecycleRegistry.currentState = Lifecycle.State.RESUMED
         }

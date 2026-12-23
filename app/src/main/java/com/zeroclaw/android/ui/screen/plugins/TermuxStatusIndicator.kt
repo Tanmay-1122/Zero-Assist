@@ -10,6 +10,7 @@ import androidx.compose.foundation.background
 import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.size
 import androidx.compose.foundation.shape.CircleShape
+import androidx.compose.material3.MaterialTheme
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.getValue
@@ -18,15 +19,12 @@ import androidx.compose.runtime.remember
 import androidx.compose.runtime.setValue
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
-import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.unit.dp
 import com.zeroclaw.android.service.termux.TermuxAutoConnector
+import com.zeroclaw.android.ui.theme.AppSuccess
+import com.zeroclaw.android.ui.theme.AppWarning
 import kotlinx.coroutines.delay
-
-private val StatusGreen = Color(0xFF4CAF50)
-private val StatusYellow = Color(0xFFFFC107)
-private val StatusRed = Color(0xFFF44336)
 
 @Composable
 fun TermuxStatusIndicator(modifier: Modifier = Modifier) {
@@ -54,12 +52,12 @@ fun TermuxStatusIndicator(modifier: Modifier = Modifier) {
 
     val color =
         when (state) {
-            is TermuxAutoConnector.ConnectionState.Connected -> StatusGreen
+            is TermuxAutoConnector.ConnectionState.Connected -> AppSuccess
             is TermuxAutoConnector.ConnectionState.Checking,
             is TermuxAutoConnector.ConnectionState.StartingBridge,
             is TermuxAutoConnector.ConnectionState.TestingConnection,
-            -> StatusYellow
-            else -> StatusRed
+            -> AppWarning
+            else -> MaterialTheme.colorScheme.error
         }
 
     Box(

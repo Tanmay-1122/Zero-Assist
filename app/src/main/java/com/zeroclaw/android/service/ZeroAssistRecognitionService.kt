@@ -22,7 +22,7 @@ import java.util.Locale
  * Speech recognizer advertised to Android when Zero-Assist is selected as the
  * device assistant.
  *
- * The assistant popup still owns its main STT flow. This service exists so the
+ * The assistant screen owns its main STT flow. This service exists so the
  * OS can treat Zero-Assist as a complete voice interaction app and, when asked
  * directly by the system, only delegates to Android's strict on-device
  * recognizer.

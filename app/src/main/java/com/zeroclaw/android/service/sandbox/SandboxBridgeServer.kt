@@ -19,6 +19,7 @@ import kotlinx.coroutines.async
 import kotlinx.coroutines.runBlocking
 import kotlinx.coroutines.sync.Semaphore
 import kotlinx.coroutines.sync.withPermit
+import org.json.JSONArray
 import org.json.JSONObject
 
 /**
@@ -36,13 +37,18 @@ import org.json.JSONObject
  * @param sandboxManager In-process sandbox runtime.
  * @param authToken      Bearer token registered with the Rust daemon via FFI.
  * @param port           Localhost port to bind (default [DEFAULT_PORT]).
- * @param maxTimeoutSecs Maximum timeout in seconds for execute commands (default 10800 = 3 hours).
+ * @param maxTimeoutSecs Maximum timeout in seconds for background commands
+ *   (default 10800 = 3 hours). Foreground commands are capped at
+ *   [MAX_FOREGROUND_TIMEOUT_SECS] so they finish inside the Rust bridge
+ *   client's 65s HTTP timeout.
  */
 class SandboxBridgeServer(
     private val sandboxManager: LinuxSandboxManager,
     private val authToken: String,
     port: Int = DEFAULT_PORT,
     private val maxTimeoutSecs: Long = DEFAULT_MAX_TIMEOUT_SECS,
+    private val accountSandboxManager: AccountSandboxManager? = null,
+    private val linuxDesktopManager: LinuxDesktopManager? = null,
 ) : NanoHTTPD("127.0.0.1", port) {
 
     // Cap concurrent proot executions to avoid unbounded process spawning.
@@ -78,6 +84,11 @@ class SandboxBridgeServer(
             "/execute" -> handleExecute(session)
             "/execute/gws" -> handleGwsExecute(session)
             "/manage_process" -> handleManageProcess(session)
+            "/account/status" -> handleAccountStatus()
+            "/account/browser" -> handleAccountBrowser(session)
+            "/account/desktop" -> handleAccountDesktop(session)
+            "/desktop/status" -> handleDesktopStatus()
+            "/desktop/action" -> handleDesktopAction(session)
             else -> errorJson(Response.Status.NOT_FOUND, "Unknown path: ${session.uri}")
         }
     }
@@ -98,7 +109,8 @@ class SandboxBridgeServer(
      *
      * JSON body fields:
      *  - command (required): shell command string
-     *  - timeout: seconds (1–60, default 30)
+     *  - timeout: seconds (default 30, max [MAX_FOREGROUND_TIMEOUT_SECS] for
+     *    foreground calls or [maxTimeoutSecs] for background calls)
      *  - working_dir: optional directory; cd persists in the session shell
      *  - env: object of key/value pairs scoped to this call only
      *  - background: boolean – run detached, returns session_id
@@ -133,20 +145,30 @@ class SandboxBridgeServer(
 
         val background = json.optBoolean("background", false)
 
-        // Detect long-running commands and suggest appropriate timeout
+        // Detect long-running commands and suggest appropriate timeout.
+        // Foreground calls must return before the Rust bridge client's 65s
+        // HTTP timeout; a longer server-side wait makes the client retry and
+        // leaves the persistent shell wedged behind the first request. Long
+        // operations belong in background mode.
         val isLongRunningCommand = detectLongRunningCommand(command)
         val suggestedTimeout = when {
             background -> maxTimeoutSecs  // Use configured max for background tasks
-            isLongRunningCommand -> maxTimeoutSecs  // Use configured max for package installs, builds, etc.
-            else -> 30L
+            isLongRunningCommand -> MAX_FOREGROUND_TIMEOUT_SECS
+            else -> DEFAULT_FOREGROUND_TIMEOUT_SECS
         }
+        val requestedTimeout = if (json.has("timeout")) json.optLong("timeout", 0L) else null
+        val timeoutSeconds = resolveTimeoutSeconds(
+            requestedTimeout = requestedTimeout,
+            background = background,
+            isLongRunning = isLongRunningCommand,
+            maxBackgroundTimeoutSecs = maxTimeoutSecs,
+        )
 
-        val timeoutSeconds = json.optLong("timeout", suggestedTimeout)
-            .coerceIn(1L, maxTimeoutSecs.coerceAtLeast(1L))
-
-        // Log diagnostic info when we auto-extend timeout
+        // Log diagnostic info when the timeout differs from the model's request.
         if (isLongRunningCommand && !json.has("timeout")) {
-            Log.d(TAG, "Detected long-running command pattern, auto-extending timeout to ${timeoutSeconds}s (max: ${maxTimeoutSecs}s): $command")
+            Log.d(TAG, "Detected long-running command; foreground timeout set to ${timeoutSeconds}s (use background=true for longer work): $command")
+        } else if (requestedTimeout != null && timeoutSeconds != requestedTimeout) {
+            Log.d(TAG, "Adjusted requested timeout ${requestedTimeout}s to ${timeoutSeconds}s (background=$background): $command")
         }
 
         // Check if this exact command is already running (deduplication for long-running commands)
@@ -158,7 +180,7 @@ class SandboxBridgeServer(
                     return okJson(JSONObject().apply {
                         put("success", false)
                         put("stdout", "")
-                        put("stderr", "This command is already running in another request. Please wait for it to complete.")
+                        put("stderr", "This exact command is already running in another request. Wait for it to finish instead of retrying.")
                         put("exit_code", -2)
                         put("duplicate_request", true)
                     })
@@ -367,6 +389,141 @@ class SandboxBridgeServer(
 
     // ── Helpers ─────────────────────────────────────────────────────────────
 
+    /**
+     * POST /account/status
+     *
+     * Returns the account sandbox lifecycle state without starting Chromium.
+     */
+    private fun handleAccountStatus(): Response {
+        val manager = accountSandboxManager
+            ?: return errorJson(Response.Status.SERVICE_UNAVAILABLE, "Account sandbox is not configured")
+        val result = runBlocking(Dispatchers.IO) {
+            runCatching { manager.currentStatus() }
+        }
+        return result.fold(
+            onSuccess = { data ->
+                okJson(JSONObject().apply {
+                    put("success", true)
+                    data.forEach { (k, v) -> put(k, toJsonValue(v)) }
+                })
+            },
+            onFailure = { accountErrorResponse(it) },
+        )
+    }
+
+    /**
+     * POST /account/browser
+     *
+     * Dispatches an account_browser action. The manager enforces the domain
+     * allowlist, rate limits, and confirmation-sensitive click guard.
+     */
+    private fun handleAccountBrowser(session: IHTTPSession): Response {
+        val manager = accountSandboxManager
+            ?: return errorJson(Response.Status.SERVICE_UNAVAILABLE, "Account sandbox is not configured")
+        val json = readJson(session) ?: return errorJson(Response.Status.BAD_REQUEST, "Invalid JSON body")
+        val result = runBlocking(Dispatchers.IO) {
+            runCatching { manager.dispatchBrowser(json) }
+        }
+        return result.fold(
+            onSuccess = { data ->
+                okJson(JSONObject().apply {
+                    put("success", true)
+                    data.forEach { (k, v) -> put(k, toJsonValue(v)) }
+                })
+            },
+            onFailure = { accountErrorResponse(it) },
+        )
+    }
+
+    /**
+     * POST /account/desktop
+     *
+     * Dispatches an account_desktop action for the in-app virtual desktop.
+     */
+    private fun handleAccountDesktop(session: IHTTPSession): Response {
+        val manager = accountSandboxManager
+            ?: return errorJson(Response.Status.SERVICE_UNAVAILABLE, "Account sandbox is not configured")
+        val json = readJson(session) ?: return errorJson(Response.Status.BAD_REQUEST, "Invalid JSON body")
+        val result = runBlocking(Dispatchers.IO) {
+            runCatching { manager.dispatchDesktop(json) }
+        }
+        return result.fold(
+            onSuccess = { data ->
+                okJson(JSONObject().apply {
+                    put("success", true)
+                    data.forEach { (k, v) -> put(k, toJsonValue(v)) }
+                })
+            },
+            onFailure = { accountErrorResponse(it) },
+        )
+    }
+
+    private fun accountErrorResponse(error: Throwable): Response {
+        val code = (error as? AccountSandboxException)?.code ?: "account_sandbox_error"
+        Log.w(TAG, "Account sandbox request failed ($code): ${error.message}")
+        return okJson(JSONObject().apply {
+            put("success", false)
+            put("code", code)
+            put("error", error.message ?: "Account sandbox request failed")
+        })
+    }
+
+    /**
+     * POST /desktop/status
+     *
+     * Returns the Linux Desktop (XFCE) lifecycle state without starting the
+     * desktop session.
+     */
+    private fun handleDesktopStatus(): Response {
+        val manager = linuxDesktopManager
+            ?: return errorJson(Response.Status.SERVICE_UNAVAILABLE, "Linux Desktop is not configured")
+        val result = runBlocking(Dispatchers.IO) {
+            runCatching { manager.currentStatus() }
+        }
+        return result.fold(
+            onSuccess = { data ->
+                okJson(JSONObject().apply {
+                    put("success", true)
+                    data.forEach { (k, v) -> put(k, toJsonValue(v)) }
+                })
+            },
+            onFailure = { desktopErrorResponse(it) },
+        )
+    }
+
+    /**
+     * POST /desktop/action
+     *
+     * Dispatches a linux_desktop action to the XFCE supervisor.
+     */
+    private fun handleDesktopAction(session: IHTTPSession): Response {
+        val manager = linuxDesktopManager
+            ?: return errorJson(Response.Status.SERVICE_UNAVAILABLE, "Linux Desktop is not configured")
+        val json = readJson(session) ?: return errorJson(Response.Status.BAD_REQUEST, "Invalid JSON body")
+        val result = runBlocking(Dispatchers.IO) {
+            runCatching { manager.dispatch(json) }
+        }
+        return result.fold(
+            onSuccess = { data ->
+                okJson(JSONObject().apply {
+                    put("success", true)
+                    data.forEach { (k, v) -> put(k, toJsonValue(v)) }
+                })
+            },
+            onFailure = { desktopErrorResponse(it) },
+        )
+    }
+
+    private fun desktopErrorResponse(error: Throwable): Response {
+        val code = (error as? LinuxDesktopException)?.code ?: "linux_desktop_error"
+        Log.w(TAG, "Linux Desktop request failed ($code): ${error.message}")
+        return okJson(JSONObject().apply {
+            put("success", false)
+            put("code", code)
+            put("error", error.message ?: "Linux Desktop request failed")
+        })
+    }
+
     /** Reads and parses the POST body as JSON, returning null on parse failure. */
     private fun readJson(session: IHTTPSession): JSONObject? {
         return try {
@@ -422,21 +579,22 @@ class SandboxBridgeServer(
 
     @Suppress("UNCHECKED_CAST")
     private fun resultToJson(result: Any?): JSONObject = when (result) {
-        is Map<*, *> -> JSONObject().apply {
-            (result as Map<String, Any?>).forEach { (k, v) ->
-                when (v) {
-                    null -> putOpt(k, null)
-                    is Int -> put(k, v)
-                    is Long -> put(k, v)
-                    is Boolean -> put(k, v)
-                    is String -> put(k, v)
-                    else -> put(k, v.toString())
-                }
-            }
-        }
+        is Map<*, *> -> toJsonValue(result) as JSONObject
         is String -> JSONObject().apply { put("output", result) }
         null -> JSONObject().apply { put("success", false); put("error", "null result") }
         else -> JSONObject().apply { put("output", result.toString()) }
+    }
+
+    /** Recursively converts maps/lists so nested tool results stay structured JSON. */
+    private fun toJsonValue(value: Any?): Any? = when (value) {
+        null -> JSONObject.NULL
+        is Int, is Long, is Boolean, is String, is Double, is Float -> value
+        is Map<*, *> -> JSONObject().apply {
+            value.forEach { (k, v) -> put(k.toString(), toJsonValue(v)) }
+        }
+        is Iterable<*> -> JSONArray().apply { value.forEach { put(toJsonValue(it)) } }
+        is Array<*> -> JSONArray().apply { value.forEach { put(toJsonValue(it)) } }
+        else -> value.toString()
     }
 
     private fun shellQuote(s: String): String = "'" + s.replace("'", "'\\''") + "'"
@@ -461,10 +619,9 @@ class SandboxBridgeServer(
         if (result["timed_out"] == true) {
             diagnostics.add("[TIMEOUT after ${timeoutSeconds}s]")
             if (isLongRunning) {
-                diagnostics.add("This operation was detected as long-running and timeout was auto-extended to ${timeoutSeconds}s (max: ${maxTimeoutSecs}s).")
-                diagnostics.add("If the operation needs more time, consider using background=true.")
+                diagnostics.add("Foreground commands are capped at ${MAX_FOREGROUND_TIMEOUT_SECS}s. Use background=true for long-running operations and poll with sandbox_manage_process.")
             } else {
-                diagnostics.add("Consider increasing the timeout parameter or using background=true.")
+                diagnostics.add("Consider increasing the timeout parameter (up to ${MAX_FOREGROUND_TIMEOUT_SECS}s) or using background=true.")
             }
 
             // Specific hints for common timeout scenarios
@@ -578,10 +735,45 @@ class SandboxBridgeServer(
         /** Default localhost port for the sandbox bridge. */
         const val DEFAULT_PORT = 49481
 
-        /** Default maximum timeout in seconds for execute commands (3 hours). */
+        /** Default maximum timeout in seconds for background execute commands (3 hours). */
         const val DEFAULT_MAX_TIMEOUT_SECS = 10800L
+
+        /** Default foreground timeout when the caller does not specify one. */
+        internal const val DEFAULT_FOREGROUND_TIMEOUT_SECS = 30L
+
+        /**
+         * Maximum foreground timeout. Kept below the Rust bridge client's 65s
+         * HTTP request timeout so the client receives a real tool result
+         * (including timeout diagnostics) instead of a transport error.
+         */
+        internal const val MAX_FOREGROUND_TIMEOUT_SECS = 50L
 
         /** Maximum accepted request body size (1 MiB) to bound memory usage. */
         private const val MAX_REQUEST_BODY_BYTES = 1 * 1024 * 1024
+
+        /**
+         * Resolves the effective command timeout for an execute request.
+         *
+         * Foreground timeouts are always clamped to [MAX_FOREGROUND_TIMEOUT_SECS];
+         * background timeouts are clamped to [maxBackgroundTimeoutSecs].
+         */
+        internal fun resolveTimeoutSeconds(
+            requestedTimeout: Long?,
+            background: Boolean,
+            isLongRunning: Boolean,
+            maxBackgroundTimeoutSecs: Long = DEFAULT_MAX_TIMEOUT_SECS,
+        ): Long {
+            val suggested = when {
+                background -> maxBackgroundTimeoutSecs
+                isLongRunning -> MAX_FOREGROUND_TIMEOUT_SECS
+                else -> DEFAULT_FOREGROUND_TIMEOUT_SECS
+            }
+            val max = if (background) {
+                maxBackgroundTimeoutSecs.coerceAtLeast(1L)
+            } else {
+                MAX_FOREGROUND_TIMEOUT_SECS
+            }
+            return (requestedTimeout ?: suggested).coerceIn(1L, max)
+        }
     }
 }

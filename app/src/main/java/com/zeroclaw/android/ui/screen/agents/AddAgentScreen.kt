@@ -675,6 +675,7 @@ private fun AgentConfigForm(
             value = modelName,
             onValueChanged = { modelName = it },
             suggestions = suggestedModels,
+            providerId = providerId,
             liveSuggestions = liveModels,
             isLoadingLive = isLoadingLive,
             isLiveData = isLiveData,

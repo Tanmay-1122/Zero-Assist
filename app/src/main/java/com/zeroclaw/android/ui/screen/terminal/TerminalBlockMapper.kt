@@ -1,6 +1,9 @@
 package com.zeroclaw.android.ui.screen.terminal
 
 import com.zeroclaw.android.model.TerminalEntry
+import kotlinx.serialization.json.Json
+import kotlinx.serialization.json.JsonArray
+import kotlinx.serialization.json.JsonObject
 
 internal object TerminalBlockMapper {
     private const val ENTRY_TYPE_INPUT = "input"
@@ -22,10 +25,10 @@ internal object TerminalBlockMapper {
                         entry.imageUris.map { uri ->
                             uri.substringAfterLast('/')
                         },
+                    imageUris = entry.imageUris,
                 )
             ENTRY_TYPE_RESPONSE -> {
-                val trimmed = entry.content.trimStart()
-                if (trimmed.startsWith("{") || trimmed.startsWith("[")) {
+                if (isStructuredJson(entry.content)) {
                     TerminalBlock.Structured(
                         id = entry.id,
                         timestamp = entry.timestamp,
@@ -57,4 +60,19 @@ internal object TerminalBlockMapper {
                     text = entry.content,
                 )
         }
+
+    /**
+     * Returns true only when the entire trimmed [content] is a valid JSON
+     * object or array. This prevents markdown responses that merely start
+     * with `{` or `[` (for example fenced snippets or prose) from being
+     * misclassified as structured JSON.
+     */
+    private fun isStructuredJson(content: String): Boolean {
+        val trimmed = content.trim()
+        if (!trimmed.startsWith("{") && !trimmed.startsWith("[")) {
+            return false
+        }
+        val element = runCatching { Json.parseToJsonElement(trimmed) }.getOrNull() ?: return false
+        return element is JsonObject || element is JsonArray
+    }
 }

@@ -202,6 +202,12 @@ internal fun SettingsContent(
                     subtitle = if (settings.identityJson.isNotBlank()) "Configured" else "Not set",
                     onClick = { onNavigate(SettingsNavAction.Identity) },
                 )
+                SettingsListItem(
+                    icon = Icons.Outlined.Schedule,
+                    title = "Routines",
+                    subtitle = "Proactive scheduled and event-triggered actions",
+                    onClick = { onNavigate(SettingsNavAction.Routines) },
+                )
             }
         }
 
@@ -324,7 +330,7 @@ internal fun SettingsContent(
                 SettingsListItem(
                     icon = Icons.Outlined.Mic,
                     title = "Voice Assistant",
-                    subtitle = "Offline speech, voice library, wake-up",
+                    subtitle = "Open assistant, wake name and voice",
                     onClick = { onNavigate(SettingsNavAction.VoiceAssistant) },
                 )
                 SettingsListItem(

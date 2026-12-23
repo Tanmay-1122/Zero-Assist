@@ -112,9 +112,6 @@ class VoiceWakeupForegroundServiceTest {
     private data object EmptyStatusWakeupDetector : VoiceWakeupDetector {
         override val status: Flow<VoiceWakeupDetectorStatus> = emptyFlow()
 
-        override suspend fun startForegroundWakeup(): VoiceWakeupStartResult =
-            VoiceWakeupStartResult.Started
-
-        override suspend fun stopForegroundWakeup() = Unit
+        override suspend fun listen() = error("The readiness check must never open the microphone.")
     }
 }

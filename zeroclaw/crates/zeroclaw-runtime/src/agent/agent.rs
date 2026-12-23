@@ -725,6 +725,7 @@ impl Agent {
                         output: format!("Cancelled by hook: {reason}"),
                         success: false,
                         tool_call_id: call.tool_call_id.clone(),
+                        blocks: Vec::new(),
                         metadata: None,
                     };
                 }
@@ -732,19 +733,31 @@ impl Agent {
         }
 
         // First try to find tool in static registry, then in activated MCP tools.
-        let (result, success, meta) =
+        let (result, success, blocks, meta) =
             if let Some(tool) = self.tools.iter().find(|t| t.name() == tool_name) {
                 match tool.execute(tool_args.clone()).await {
                     Ok(r) => {
+                        let zeroclaw_api::tool::ToolResult {
+                            success,
+                            output,
+                            error,
+                            blocks,
+                            metadata,
+                        } = r;
                         self.observer.record_event(&ObserverEvent::ToolCall {
                             tool: tool_name.clone(),
                             duration: start.elapsed(),
-                            success: r.success,
+                            success,
                         });
-                        if r.success {
-                            (r.output, true, r.metadata)
+                        if success {
+                            (output, true, blocks, metadata)
                         } else {
-                            (format!("Error: {}", r.error.unwrap_or(r.output)), false, None)
+                            (
+                                format!("Error: {}", error.unwrap_or(output)),
+                                false,
+                                blocks,
+                                None,
+                            )
                         }
                     }
                     Err(e) => {
@@ -753,7 +766,12 @@ impl Agent {
                             duration: start.elapsed(),
                             success: false,
                         });
-                        (format!("Error executing {}: {e}", tool_name), false, None)
+                        (
+                            format!("Error executing {}: {e}", tool_name),
+                            false,
+                            Vec::new(),
+                            None,
+                        )
                     }
                 }
             } else if let Some(activated_arc) = self.activated_tools.as_ref() {
@@ -761,15 +779,27 @@ impl Agent {
                 if let Some(tool) = activated_opt {
                     match tool.execute(tool_args.clone()).await {
                         Ok(r) => {
+                            let zeroclaw_api::tool::ToolResult {
+                                success,
+                                output,
+                                error,
+                                blocks,
+                                metadata,
+                            } = r;
                             self.observer.record_event(&ObserverEvent::ToolCall {
                                 tool: tool_name.clone(),
                                 duration: start.elapsed(),
-                                success: r.success,
+                                success,
                             });
-                            if r.success {
-                                (r.output, true, r.metadata)
+                            if success {
+                                (output, true, blocks, metadata)
                             } else {
-                                (format!("Error: {}", r.error.unwrap_or(r.output)), false, None)
+                                (
+                                    format!("Error: {}", error.unwrap_or(output)),
+                                    false,
+                                    blocks,
+                                    None,
+                                )
                             }
                         }
                         Err(e) => {
@@ -778,14 +808,29 @@ impl Agent {
                                 duration: start.elapsed(),
                                 success: false,
                             });
-                            (format!("Error executing {}: {e}", tool_name), false, None)
+                            (
+                                format!("Error executing {}: {e}", tool_name),
+                                false,
+                                Vec::new(),
+                                None,
+                            )
                         }
                     }
                 } else {
-                    (format!("Unknown tool: {}", tool_name), false, None)
+                    (
+                        format!("Unknown tool: {}", tool_name),
+                        false,
+                        Vec::new(),
+                        None,
+                    )
                 }
             } else {
-                (format!("Unknown tool: {}", tool_name), false, None)
+                (
+                    format!("Unknown tool: {}", tool_name),
+                    false,
+                    Vec::new(),
+                    None,
+                )
             };
 
         let duration = start.elapsed();
@@ -796,7 +841,7 @@ impl Agent {
                 success,
                 output: result.clone(),
                 error: None,
-                blocks: Vec::new(),
+                blocks: blocks.clone(),
                 metadata: meta.clone(),
             };
             hooks
@@ -809,6 +854,7 @@ impl Agent {
             output: result,
             success,
             tool_call_id: call.tool_call_id.clone(),
+            blocks,
             metadata: meta,
         }
     }

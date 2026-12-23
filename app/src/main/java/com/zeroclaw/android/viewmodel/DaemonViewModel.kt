@@ -7,10 +7,7 @@
 package com.zeroclaw.android.viewmodel
 
 import android.app.Application
-import android.content.Context
 import android.content.Intent
-import android.net.ConnectivityManager
-import android.util.Log
 import androidx.lifecycle.AndroidViewModel
 import androidx.lifecycle.viewModelScope
 import com.zeroclaw.android.ZeroClawApplication
@@ -26,7 +23,6 @@ import com.zeroclaw.android.service.CostBridge
 import com.zeroclaw.android.service.DaemonServiceBridge
 import com.zeroclaw.android.service.LiveActivityGrouper
 import com.zeroclaw.android.service.ZeroClawDaemonService
-import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.Job
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.flow.MutableStateFlow
@@ -34,18 +30,11 @@ import kotlinx.coroutines.flow.SharingStarted
 import kotlinx.coroutines.flow.StateFlow
 import kotlinx.coroutines.flow.asStateFlow
 import kotlinx.coroutines.flow.emptyFlow
-import kotlinx.coroutines.flow.first
 import kotlinx.coroutines.flow.flatMapLatest
 import kotlinx.coroutines.flow.flowOf
 import kotlinx.coroutines.flow.map
 import kotlinx.coroutines.flow.stateIn
 import kotlinx.coroutines.launch
-import kotlinx.coroutines.withContext
-import okhttp3.MediaType.Companion.toMediaType
-import okhttp3.OkHttpClient
-import okhttp3.Request
-import okhttp3.RequestBody.Companion.toRequestBody
-import org.json.JSONObject
 
 /**
  * Represents the possible states of an asynchronous daemon UI operation.
@@ -191,28 +180,6 @@ class DaemonViewModel(
     val costSummary: StateFlow<CostSummary?> = _costSummary.asStateFlow()
 
     private var costPollJob: Job? = null
-    private var webPollJob: Job? = null
-
-    private val _webEnabled = MutableStateFlow<Boolean?>(null)
-
-    /**
-     * Whether the gateway web dashboard server is currently enabled.
-     *
-     * `null` means unknown (daemon not running or not yet polled).
-     */
-    val webEnabled: StateFlow<Boolean?> = _webEnabled.asStateFlow()
-
-    /**
-     * Whether the web server toggle is currently in-flight.
-     */
-    private val _webToggling = MutableStateFlow(false)
-    val webToggling: StateFlow<Boolean> = _webToggling.asStateFlow()
-
-    private val _localIpAddress = MutableStateFlow<String?>(null)
-    val localIpAddress: StateFlow<String?> = _localIpAddress.asStateFlow()
-
-    private val _gatewayPort = MutableStateFlow(42617)
-    val gatewayPort: StateFlow<Int> = _gatewayPort.asStateFlow()
 
     init {
         viewModelScope.launch {
@@ -221,25 +188,20 @@ class DaemonViewModel(
                     ServiceState.RUNNING -> {
                         refreshDashboardMetrics()
                         startCostPolling()
-                        startWebPolling()
-                        refreshLocalIpAddress()
-                        _gatewayPort.value = getGatewayPort()
                     }
                     ServiceState.STOPPED -> {
-                        stopAllPolling()
+                        stopCostPolling()
                         _statusState.value = DaemonUiState.Idle
                         _costSummary.value = null
-                        _webEnabled.value = null
                     }
                     ServiceState.ERROR -> {
-                        stopAllPolling()
+                        stopCostPolling()
                         _statusState.value =
                             DaemonUiState.Error(
                                 detail = bridge.lastError.value ?: "Unknown daemon error",
                                 retry = { requestStart() },
                             )
                         _costSummary.value = null
-                        _webEnabled.value = null
                     }
                     ServiceState.STARTING ->
                         _statusState.value = DaemonUiState.Loading
@@ -395,113 +357,9 @@ class DaemonViewModel(
         costPollJob = null
     }
 
-    private fun stopAllPolling() {
-        stopCostPolling()
-        stopWebPolling()
-    }
-
-    @Suppress("TooGenericExceptionCaught")
-    private fun startWebPolling() {
-        stopWebPolling()
-        webPollJob =
-            viewModelScope.launch {
-                while (true) {
-                    delay(WEB_POLL_INTERVAL_MS)
-                    try {
-                        fetchWebStatus()
-                    } catch (_: Exception) {
-                        // web poll failure is non-fatal
-                    }
-                }
-            }
-    }
-
-    private fun stopWebPolling() {
-        webPollJob?.cancel()
-        webPollJob = null
-    }
-
-    @Suppress("TooGenericExceptionCaught")
-    private suspend fun fetchWebStatus() {
-        val port = getGatewayPort()
-        val client = app.sharedHttpClient
-        val request =
-            Request.Builder()
-                .url("http://127.0.0.1:$port/admin/web/status")
-                .get()
-                .build()
-        try {
-            val response = withContext(Dispatchers.IO) { client.newCall(request).execute() }
-            if (response.isSuccessful) {
-                val body = response.body?.string() ?: return
-                val json = JSONObject(body)
-                _webEnabled.value = json.optBoolean("web_enabled", true)
-            }
-        } catch (_: Exception) {
-            // daemon may not be fully ready yet
-        }
-    }
-
-    /**
-     * Toggles the web dashboard server on or off.
-     *
-     * Calls POST /admin/web/toggle on the local gateway.
-     */
-    @Suppress("TooGenericExceptionCaught")
-    fun toggleWebServer() {
-        if (_webToggling.value) return
-        viewModelScope.launch {
-            _webToggling.value = true
-            try {
-                val port = getGatewayPort()
-                val client = app.sharedHttpClient
-                val request =
-                    Request.Builder()
-                        .url("http://127.0.0.1:$port/admin/web/toggle")
-                        .post("".toRequestBody("application/json".toMediaType()))
-                        .build()
-                val response = withContext(Dispatchers.IO) { client.newCall(request).execute() }
-                if (response.isSuccessful) {
-                    val body = response.body?.string() ?: return@launch
-                    val json = JSONObject(body)
-                    _webEnabled.value = json.optBoolean("web_enabled", true)
-                }
-            } catch (_: Exception) {
-                // toggle failure is non-fatal
-            } finally {
-                _webToggling.value = false
-            }
-        }
-    }
-
-    private suspend fun getGatewayPort(): Int {
-        val settings = app.settingsRepository.settings.first()
-        return settings.port
-    }
-
-    private fun refreshLocalIpAddress() {
-        _localIpAddress.value = getLocalIpAddress(app)
-    }
-
     /** Constants for [DaemonViewModel]. */
     companion object {
         private const val COST_POLL_INTERVAL_MS = 30_000L
-        private const val WEB_POLL_INTERVAL_MS = 10_000L
         private const val STOP_TIMEOUT_MS = 5_000L
-
-        /** Returns the device's non-loopback IPv4 address, or null. */
-        fun getLocalIpAddress(context: Context): String? {
-            val cm = context.getSystemService(Context.CONNECTIVITY_SERVICE) as? ConnectivityManager
-                ?: return null
-            val network = cm.activeNetwork ?: return null
-            val linkProps = cm.getLinkProperties(network) ?: return null
-            return linkProps.linkAddresses
-                .firstOrNull {
-                    val addr = it.address?.hostAddress ?: ""
-                    addr.contains(".") && !addr.startsWith("127.")
-                }
-                ?.address
-                ?.hostAddress
-        }
     }
 }

@@ -12,9 +12,12 @@ import com.zeroclaw.android.data.repository.ApiKeyRepository
 import com.zeroclaw.android.media.MediaIntentClassifier
 import com.zeroclaw.android.media.NativeImageSearch
 import com.zeroclaw.android.model.Agent
+import com.zeroclaw.android.model.ProcessedImage
 import com.zeroclaw.android.model.ProviderAuthType
 import com.zeroclaw.android.model.ThinkingLevel
 import com.zeroclaw.android.model.ToolSpec
+import com.zeroclaw.android.service.askuser.AskUserScope
+import com.zeroclaw.android.service.routine.RoutineChatScope
 import java.security.MessageDigest
 import java.time.LocalDateTime
 import java.time.temporal.ChronoUnit
@@ -38,10 +41,9 @@ data class ConversationMessage(
  * Rehydrates the singleton native session for a specific agent and streams the
  * response back to the caller while maintaining per-agent history in Kotlin.
  *
- * **Performance optimizations:**
- * - Caches tool catalog and channel list to avoid rebuilding on every request
- * - Caches session prompts by fingerprint
- * - Reduces unnecessary session recreations by smart key comparison
+ * Tool, channel, and thinking metadata are refreshed on every turn so changes
+ * take effect immediately; session recreation is still avoided when the
+ * resulting session key matches the active session.
  */
 class AgentConversationEngine(
     private val apiKeyRepository: ApiKeyRepository,
@@ -52,42 +54,19 @@ class AgentConversationEngine(
     private val offlineMemoryContextProvider: OfflineMemoryContextProvider =
         OfflineMemoryContextProvider { null },
 ) {
-    private val histories = linkedMapOf<String, MutableList<ConversationMessage>>()
+    private val histories =
+        java.util.concurrent.ConcurrentHashMap<String, MutableList<ConversationMessage>>()
     private val sessionMutex = Mutex()
     private var activeSessionKey: SessionKey? = null
-
-    // ===== Performance caches =====
-    private data class ToolCatalogCache(
-        val tools: List<ToolSpec>,
-        val timestamp: Long,
-        val fingerprint: String,
-    )
-
-    private data class ChannelListCache(
-        val channels: List<ChannelStatus>,
-        val timestamp: Long,
-        val fingerprint: String,
-    )
-
-    private data class SessionPromptCache(
-        val prompt: SessionPrompt,
-        val timestamp: Long,
-    )
-
-    @Volatile
-    private var toolCatalogCache: ToolCatalogCache? = null
-
-    @Volatile
-    private var channelListCache: ChannelListCache? = null
-
-    private val sessionPromptCache = linkedMapOf<String, SessionPromptCache>()
-    private val promptCacheMutex = Mutex()
 
     /**
      * Ensures an agent has an initialized history starting with its system prompt.
      */
-    fun initAgent(agent: Agent) {
-        histories.getOrPut(agent.id) {
+    fun initAgent(
+        agent: Agent,
+        conversationId: String = DEFAULT_CONVERSATION_ID,
+    ) {
+        histories.getOrPut(historyKey(conversationId, agent.id)) {
             mutableListOf(
                 ConversationMessage(
                     role = ROLE_SYSTEM,
@@ -100,15 +79,19 @@ class AgentConversationEngine(
     /**
      * Returns the current in-memory history for one agent.
      */
-    fun getHistory(agentId: String): List<ConversationMessage> =
-        histories[agentId]?.toList().orEmpty()
+    fun getHistory(
+        agentId: String,
+        conversationId: String = DEFAULT_CONVERSATION_ID,
+    ): List<ConversationMessage> =
+        histories[historyKey(conversationId, agentId)]?.toList().orEmpty()
 
     /**
-     * Replaces the current in-memory history for one agent.
+     * Replaces the current in-memory history for one agent in one conversation.
      */
     fun replaceHistory(
         agent: Agent,
         messages: List<ConversationMessage>,
+        conversationId: String = DEFAULT_CONVERSATION_ID,
     ) {
         val sanitized =
             messages
@@ -133,9 +116,16 @@ class AgentConversationEngine(
             )
         }
 
-        histories[agent.id] = sanitized
-        // Always force session recreation when history is replaced to prevent old messages from persisting
-        if (activeSessionKey?.agentId == agent.id) {
+        val normalizedConversationId = conversationId.ifBlank { DEFAULT_CONVERSATION_ID }
+        histories[historyKey(normalizedConversationId, agent.id)] = sanitized
+        // Force session recreation only when the replaced history belongs to the
+        // conversation that owns the live native session. Replacing histories for
+        // a background or newly-selected conversation must not destroy an
+        // in-flight turn from another conversation.
+        if (
+            activeSessionKey?.agentId == agent.id &&
+            activeSessionKey?.conversationId == normalizedConversationId
+        ) {
             Log.d(TAG, "Invalidating session for agent ${agent.id} due to history replacement")
             invalidateActiveSession()
         }
@@ -148,33 +138,37 @@ class AgentConversationEngine(
     suspend fun sendMessage(
         agent: Agent,
         userMessage: String,
+        images: List<ProcessedImage> = emptyList(),
         onChunk: suspend (String) -> Unit,
         onComplete: suspend (String) -> Unit,
         onError: suspend (String) -> Unit,
         listener: ConversationSessionListener? = null,
         onTypingStarted: suspend () -> Unit = {},
         thinkingLevelOverride: ThinkingLevel? = null,
+        conversationId: String = DEFAULT_CONVERSATION_ID,
     ) {
         val parsedMessage = ThinkingLevelManager.parseDirective(userMessage)
         val messageForModel = parsedMessage.message.trim()
-        if (messageForModel.isEmpty()) {
+        if (messageForModel.isEmpty() && images.isEmpty()) {
             onError("Cannot send an empty message.")
             return
         }
         val effectiveThinkingLevel = parsedMessage.level ?: thinkingLevelOverride ?: agent.thinkingLevel
 
         sessionMutex.withLock {
-            initAgent(agent)
+            initAgent(agent, conversationId)
+            val historyKey = historyKey(conversationId, agent.id)
 
             // Handle explicit image-display requests in the client so the result is
             // rendered inline instead of sending the model to browser/device tools.
-            val isImageDisplayRequest = MediaIntentClassifier.isImageDisplayRequest(messageForModel)
+            val isImageDisplayRequest =
+                images.isEmpty() && MediaIntentClassifier.isImageDisplayRequest(messageForModel)
             if (isImageDisplayRequest) {
                 onTypingStarted()
                 val nativeResponse = NativeImageSearch.search(messageForModel).getOrNull()
                 if (!nativeResponse.isNullOrBlank()) {
-                    histories[agent.id] = (
-                        histories.getValue(agent.id) +
+                    histories[historyKey] = (
+                        histories.getValue(historyKey) +
                             ConversationMessage(role = ROLE_USER, content = messageForModel) +
                             ConversationMessage(role = ROLE_ASSISTANT, content = nativeResponse)
                         ).toMutableList()
@@ -200,7 +194,7 @@ class AgentConversationEngine(
 
             // Route on-device agents through the local inference engine.
             if (agent.provider == "on-device" && onDeviceEngine != null) {
-                val existingHistory = histories.getValue(agent.id).toList()
+                val existingHistory = histories.getValue(historyKey).toList()
                 val sessionPrompt =
                     buildOfflineSessionPrompt(
                         agent = agent,
@@ -216,11 +210,12 @@ class AgentConversationEngine(
                     onComplete,
                     onError,
                     onTypingStarted,
+                    conversationId,
                 )
                 return@withLock
             }
 
-            val existingHistory = histories.getValue(agent.id).toList()
+            val existingHistory = histories.getValue(historyKey).toList()
             val sessionPrompt = buildSessionPrompt(agent, effectiveThinkingLevel)
 
             var reportedError: String? = null
@@ -229,21 +224,29 @@ class AgentConversationEngine(
 
             try {
                 withContext(Dispatchers.IO) {
-                    ensureNativeSession(agent, credentials, existingHistory, sessionPrompt)
+                    ensureNativeSession(agent, credentials, existingHistory, sessionPrompt, conversationId)
                 }
                 onTypingStarted()
 
                 val eventChannel = Channel<StreamEvent>(Channel.UNLIMITED)
+                // Inherit the chat scope established by the calling surface
+                // (e.g. `agent:<familyId>` for group chat) so `ask_user` can
+                // route its question card back to the same conversation. Without
+                // an interactive chat scope, mark the turn as background so the
+                // tool fails fast instead of waiting for a card nobody sees.
+                val askUserScope = RoutineChatScope.currentScope() ?: AskUserScope.BACKGROUND_SCOPE
                 coroutineScope {
                     val sendJob =
                         async(Dispatchers.IO) {
                             try {
-                                sessionBridge.send(
-                                    message = modelMessage,
-                                    imageData = emptyList(),
-                                    mimeTypes = emptyList(),
-                                    listener = eventChannel.asSessionListener(),
-                                )
+                                AskUserScope.withScope(askUserScope) {
+                                    sessionBridge.send(
+                                        message = modelMessage,
+                                        imageData = images.map { it.base64Data },
+                                        mimeTypes = images.map { it.mimeType },
+                                        listener = eventChannel.asSessionListener(),
+                                    )
+                                }
                             } finally {
                                 eventChannel.close()
                             }
@@ -310,11 +313,12 @@ class AgentConversationEngine(
                     }
 
                     if (refreshedHistory.isNotEmpty()) {
-                        histories[agent.id] = normalizeRefreshedHistory(agent, refreshedHistory).toMutableList()
+                        histories[historyKey] =
+                            normalizeRefreshedHistory(agent, refreshedHistory).toMutableList()
                     }
                 } else {
                     // Normal path: append new messages without expensive refresh
-                    histories[agent.id] =
+                    histories[historyKey] =
                         (
                             existingHistory +
                                 ConversationMessage(role = ROLE_USER, content = messageForModel) +
@@ -351,6 +355,7 @@ class AgentConversationEngine(
         onComplete: suspend (String) -> Unit,
         onError: suspend (String) -> Unit,
         onTypingStarted: suspend () -> Unit,
+        conversationId: String = DEFAULT_CONVERSATION_ID,
     ) {
         val engine = onDeviceEngine ?: return onError("On-device engine not available.")
         try {
@@ -375,7 +380,7 @@ class AgentConversationEngine(
                 systemPrompt = sessionPrompt.content,
             )
             if (response.isNotEmpty()) {
-                histories.getOrPut(agent.id) { mutableListOf() }.apply {
+                histories.getOrPut(historyKey(conversationId, agent.id)) { mutableListOf() }.apply {
                     add(ConversationMessage(role = ROLE_USER, content = message))
                     add(ConversationMessage(role = ROLE_ASSISTANT, content = response))
                 }
@@ -408,21 +413,31 @@ class AgentConversationEngine(
     /**
      * Clears the in-memory history for one agent.
      */
-    fun clearHistory(agentId: String) {
-        histories.remove(agentId)
-        if (activeSessionKey?.agentId == agentId) {
+    fun clearHistory(
+        agentId: String,
+        conversationId: String = DEFAULT_CONVERSATION_ID,
+    ) {
+        val normalizedConversationId = conversationId.ifBlank { DEFAULT_CONVERSATION_ID }
+        histories.remove(historyKey(normalizedConversationId, agentId))
+        if (
+            activeSessionKey?.agentId == agentId &&
+            activeSessionKey?.conversationId == normalizedConversationId
+        ) {
             invalidateActiveSession()
         }
     }
 
+    private fun historyKey(
+        conversationId: String,
+        agentId: String,
+    ): String = "${conversationId.ifBlank { DEFAULT_CONVERSATION_ID }}::$agentId"
+
     /**
-     * Invalidates all caches. Call this when settings change or tools are updated.
+     * Retained for callers from when prompts and catalogs were cached.
+     * Catalogs and prompts are rebuilt on each turn, so there is nothing to clear.
      */
     fun invalidateCaches() {
-        toolCatalogCache = null
-        channelListCache = null
-        sessionPromptCache.clear()
-        Log.d(TAG, "All caches invalidated")
+        Log.d(TAG, "Caches invalidated (prompts are always rebuilt)")
     }
 
     private fun ensureNativeSession(
@@ -430,8 +445,9 @@ class AgentConversationEngine(
         credentials: ResolvedCredentials,
         existingHistory: List<ConversationMessage>,
         sessionPrompt: SessionPrompt,
+        conversationId: String,
     ) {
-        val sessionKey = SessionKey.from(agent, credentials, sessionPrompt)
+        val sessionKey = SessionKey.from(agent, credentials, sessionPrompt, conversationId)
 
         // Smart comparison: skip recreation if key matches
         if (activeSessionKey == sessionKey) {
@@ -477,32 +493,16 @@ class AgentConversationEngine(
         agent: Agent,
         thinkingLevel: ThinkingLevel,
     ): SessionPrompt {
-        // Generate cache key
-        val cacheKey = "${agent.id}:${thinkingLevel.name}"
-
-        // Check cache first
-        promptCacheMutex.withLock {
-            sessionPromptCache[cacheKey]?.let { cached ->
-                val age = System.currentTimeMillis() - cached.timestamp
-                if (age < PROMPT_CACHE_VALIDITY_MS) {
-                    Log.d(TAG, "Using cached session prompt for ${agent.id} (age: ${age}ms)")
-                    return cached.prompt
-                }
-            }
-        }
-
         val startTime = System.currentTimeMillis()
 
-        // Get or refresh tool catalog cache
-        val toolsResult = getCachedOrFetchTools()
+        val toolsResult = runCatching { toolCatalogBridge.listTools() }
         val activeTools =
             toolsResult
                 .getOrElse { emptyList() }
                 .filter { it.isActive }
                 .sortedBy { it.name }
 
-        // Get or refresh channel list cache
-        val channelsResult = getCachedOrFetchChannels()
+        val channelsResult = runCatching { channelStatusBridge.listChannels() }
         val activeChannels =
             channelsResult
                 .getOrElse { emptyList() }
@@ -511,130 +511,100 @@ class AgentConversationEngine(
 
         val toolFingerprint =
             if (toolsResult.isSuccess) {
-                toolCatalogCache?.fingerprint ?: fingerprint("tools-unavailable")
+                fingerprint(
+                    toolsResult.getOrThrow().joinToString(separator = "\n") { tool ->
+                        "${tool.name}\u0000${tool.description}\u0000${tool.parametersJson}\u0000${tool.isActive}"
+                    },
+                )
             } else {
                 fingerprint("tools-unavailable")
             }
 
         val channelFingerprint =
             if (channelsResult.isSuccess) {
-                channelListCache?.fingerprint ?: fingerprint("channels-unavailable")
+                fingerprint(
+                    channelsResult.getOrThrow().joinToString(separator = "\n") { channel ->
+                        "${channel.typeName}\u0000${channel.displayName}\u0000${channel.details}\u0000${channel.isEnabled}"
+                    },
+                )
             } else {
                 fingerprint("channels-unavailable")
             }
 
         val now = LocalDateTime.now()
 
-        val prompt = SessionPrompt(
-            content =
-                buildString {
-                    appendLine("Instructions: Use tools when needed. Report actual results only. No narration.")
-                    appendLine()
-                    appendChannelsSection(activeChannels, channelsResult.exceptionOrNull())
-                    appendToolsSection(activeTools, toolsResult.exceptionOrNull())
-                    appendLine("Safety: Ask before destructive actions.")
-                    appendLine()
-                    appendLine("## Identity")
-                    appendLine(resolvedSystemPrompt(agent))
-                    appendLine()
-                    appendLine("## Context")
-                    appendLine(
-                        "Date: ${now.toLocalDate()} | Time: ${
-                            now.toLocalTime().truncatedTo(ChronoUnit.SECONDS)
-                        }",
-                    )
-                },
-            agentPromptFingerprint = fingerprint(resolvedSystemPrompt(agent)),
-            thinkingLevel = thinkingLevel,
-            toolFingerprint = toolFingerprint,
-            channelFingerprint = channelFingerprint,
-        )
-
-        // Cache the result
-        promptCacheMutex.withLock {
-            sessionPromptCache[cacheKey] = SessionPromptCache(
-                prompt = prompt,
-                timestamp = System.currentTimeMillis(),
+        val prompt =
+            SessionPrompt(
+                content =
+                    buildString {
+                        appendLine("Instructions: Use tools when needed. Report actual results only. No narration.")
+                        appendLine()
+                        appendCriticalSections()
+                        appendChannelsSection(activeChannels, channelsResult.exceptionOrNull())
+                        appendToolsSection(activeTools, toolsResult.exceptionOrNull())
+                        appendThinkingSection(thinkingLevel)
+                        appendLine("Safety: Ask before destructive actions.")
+                        appendLine()
+                        appendLine("## Identity")
+                        appendLine(resolvedSystemPrompt(agent))
+                        appendLine()
+                        appendLine("## Current Date & Time")
+                        appendLine(
+                            "Date: ${now.toLocalDate()} | Time: ${
+                                now.toLocalTime().truncatedTo(ChronoUnit.SECONDS)
+                            }",
+                        )
+                    },
+                agentPromptFingerprint = fingerprint(resolvedSystemPrompt(agent)),
+                thinkingLevel = thinkingLevel,
+                toolFingerprint = toolFingerprint,
+                channelFingerprint = channelFingerprint,
             )
-            // LRU eviction: keep only the most recent 10 prompts
-            if (sessionPromptCache.size > MAX_CACHED_PROMPTS) {
-                sessionPromptCache.remove(sessionPromptCache.keys.first())
-            }
-        }
 
         val duration = System.currentTimeMillis() - startTime
-        Log.d(TAG, "Session prompt built and cached in ${duration}ms")
-
+        Log.d(TAG, "Session prompt built in ${duration}ms")
         return prompt
     }
 
-    /**
-     * Gets tools from cache or fetches fresh if cache is stale.
-     */
-    private suspend fun getCachedOrFetchTools(): Result<List<ToolSpec>> {
-        toolCatalogCache?.let { cached ->
-            val age = System.currentTimeMillis() - cached.timestamp
-            if (age < TOOL_CACHE_VALIDITY_MS) {
-                Log.d(TAG, "Using cached tool catalog (age: ${age}ms)")
-                return Result.success(cached.tools)
-            }
-        }
-
-        return runCatching {
-            toolCatalogBridge.listTools().also { tools ->
-                val fingerprint = fingerprint(
-                    tools.joinToString(separator = "\n") { tool ->
-                        "${tool.name}\u0000${tool.description}\u0000${tool.parametersJson}"
-                    },
-                )
-                toolCatalogCache = ToolCatalogCache(
-                    tools = tools,
-                    timestamp = System.currentTimeMillis(),
-                    fingerprint = fingerprint,
-                )
-                Log.d(TAG, "Tool catalog refreshed (${tools.size} tools)")
-            }
-        }
-    }
-
-    /**
-     * Gets channels from cache or fetches fresh if cache is stale.
-     */
-    private suspend fun getCachedOrFetchChannels(): Result<List<ChannelStatus>> {
-        channelListCache?.let { cached ->
-            val age = System.currentTimeMillis() - cached.timestamp
-            if (age < CHANNEL_CACHE_VALIDITY_MS) {
-                Log.d(TAG, "Using cached channel list (age: ${age}ms)")
-                return Result.success(cached.channels)
-            }
-        }
-
-        return runCatching {
-            channelStatusBridge.listChannels().also { channels ->
-                val fingerprint = fingerprint(
-                    channels.joinToString(separator = "\n") { channel ->
-                        "${channel.typeName}\u0000${channel.displayName}\u0000${channel.details}"
-                    },
-                )
-                channelListCache = ChannelListCache(
-                    channels = channels,
-                    timestamp = System.currentTimeMillis(),
-                    fingerprint = fingerprint,
-                )
-                Log.d(TAG, "Channel list refreshed (${channels.size} channels)")
-            }
-        }
+    private fun StringBuilder.appendCriticalSections() {
+        appendLine("## CRITICAL: No Tool Narration")
+        appendLine(
+            "Do not announce or narrate tool calls in prose. Invoke the tool directly, then report what actually happened.",
+        )
+        appendLine()
+        appendLine("## CRITICAL: Tool Honesty")
+        appendLine(
+            "Only report outputs you actually received from a tool. If a tool fails or is unavailable, say so plainly.",
+        )
+        appendLine()
     }
 
     private fun StringBuilder.appendChannelsSection(
         activeChannels: List<ChannelStatus>,
         channelListError: Throwable?,
     ) {
-        if (channelListError != null || activeChannels.isEmpty()) {
-            return // Skip if unavailable or empty
+        if (channelListError != null) {
+            appendLine("## Channels")
+            appendLine("Channel status is unavailable for this turn.")
+            appendLine()
+            return
+        }
+        if (activeChannels.isEmpty()) {
+            return
         }
 
-        appendLine("Channels: ${activeChannels.joinToString { it.displayName }}")
+        appendLine("## Channels")
+        activeChannels.forEach { channel ->
+            val state = if (channel.isEnabled) "enabled" else "disabled"
+            val details =
+                channel.details
+                    .trim()
+                    .takeIf { it.isNotEmpty() }
+                    ?.let { " ($it)" }
+                    .orEmpty()
+            appendLine("- ${channel.displayName}: $state$details")
+        }
+        appendLine("Channels are runtime integrations, not callable tools.")
         appendLine()
     }
 
@@ -643,17 +613,33 @@ class AgentConversationEngine(
         toolListError: Throwable?,
     ) {
         if (toolListError != null) {
-            return // Skip if unavailable
+            appendLine("## Tools")
+            appendLine("Tool metadata is unavailable for this turn. Do not claim to have used tools you cannot see.")
+            appendLine()
+            return
         }
-
         if (activeTools.isEmpty()) {
-            return // Skip if no tools
+            appendLine("## Tools")
+            appendLine("No tools are available for this turn.")
+            appendLine()
+            return
         }
 
         appendLine("## Tools")
+        appendLine("Call a tool by emitting a tool_call block:")
+        appendLine("<tool_call>{\"name\":\"tool_name\",\"arguments\":{}}</tool_call>")
+        appendLine()
         activeTools.forEach { tool ->
-            appendLine("- ${tool.name}: ${tool.description}")
+            appendLine("- **${tool.name}**: ${tool.description}")
+            appendLine("  Parameters: `${tool.parametersJson}`")
         }
+        appendLine()
+    }
+
+    private fun StringBuilder.appendThinkingSection(thinkingLevel: ThinkingLevel) {
+        appendLine("## Thinking Level")
+        appendLine("Level: ${thinkingLevel.label}")
+        thinkingLevel.systemPromptPrefix?.let { prefix -> appendLine(prefix) }
         appendLine()
     }
 
@@ -829,6 +815,7 @@ class AgentConversationEngine(
 
     private data class SessionKey(
         val agentId: String,
+        val conversationId: String,
         val provider: String,
         val model: String,
         val apiKeyFingerprint: String?,
@@ -844,9 +831,11 @@ class AgentConversationEngine(
                 agent: Agent,
                 credentials: ResolvedCredentials,
                 sessionPrompt: SessionPrompt,
+                conversationId: String,
             ): SessionKey =
                 SessionKey(
                     agentId = agent.id,
+                    conversationId = conversationId.ifBlank { DEFAULT_CONVERSATION_ID },
                     provider = agent.provider,
                     model = agent.modelName,
                     apiKeyFingerprint = apiKeyFingerprint(credentials.apiKey),
@@ -876,6 +865,7 @@ class AgentConversationEngine(
 
     private companion object {
         private const val TAG = "AgentConversationEngine"
+        private const val DEFAULT_CONVERSATION_ID = "default"
         private const val ROLE_SYSTEM = "system"
         private const val ROLE_USER = "user"
         private const val ROLE_ASSISTANT = "assistant"
@@ -889,12 +879,6 @@ class AgentConversationEngine(
             "The client renders images natively. For this image-display request, do not use device control, " +
                 "browser navigation, or page links. If you must answer through the model, return direct HTTP(S) " +
                 "image URLs only as Markdown image blocks (`![description](url)`), one per image.\n\nUser request: "
-
-        // Cache validity periods
-        private const val TOOL_CACHE_VALIDITY_MS = 30_000L // 30 seconds
-        private const val CHANNEL_CACHE_VALIDITY_MS = 30_000L // 30 seconds
-        private const val PROMPT_CACHE_VALIDITY_MS = 60_000L // 60 seconds
-        private const val MAX_CACHED_PROMPTS = 10 // LRU limit
 
         private fun apiKeyFingerprint(apiKey: String?): String? =
             apiKey

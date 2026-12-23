@@ -9,6 +9,7 @@ package com.zeroclaw.android.service
 import com.zeroclaw.android.data.repository.ApiKeyRepository
 import com.zeroclaw.android.model.Agent
 import com.zeroclaw.android.model.ApiKey
+import com.zeroclaw.android.model.ProcessedImage
 import com.zeroclaw.android.model.ThinkingLevel
 import com.zeroclaw.android.model.ToolSpec
 import kotlinx.coroutines.CompletableDeferred
@@ -121,6 +122,75 @@ class AgentConversationEngineTest {
         }
 
     @Test
+    @DisplayName("forwards attached image payloads to the native session")
+    fun `forwards attached image payloads to the native session`() =
+        runTest {
+            val bridge = FakeConversationSessionBridge()
+            val engine = testEngine(bridge = bridge)
+            val images =
+                listOf(
+                    ProcessedImage(
+                        base64Data = "YWJj",
+                        mimeType = "image/jpeg",
+                        width = 2,
+                        height = 2,
+                        originalUri = "camera://capture",
+                        displayName = "capture.jpg",
+                    ),
+                    ProcessedImage(
+                        base64Data = "ZGVm",
+                        mimeType = "image/png",
+                        width = 4,
+                        height = 4,
+                        originalUri = "content://media/external/images/2",
+                        displayName = "second.png",
+                    ),
+                )
+
+            engine.sendMessage(
+                agent = testAgent(),
+                userMessage = "what is in these images",
+                images = images,
+                onChunk = {},
+                onComplete = {},
+                onError = { message -> throw AssertionError(message) },
+            )
+
+            assertEquals(listOf("what is in these images"), bridge.sentMessages)
+            assertEquals(listOf(listOf("YWJj", "ZGVm")), bridge.sentImageData)
+            assertEquals(listOf(listOf("image/jpeg", "image/png")), bridge.sentMimeTypes)
+        }
+
+    @Test
+    @DisplayName("image-display shortcut is skipped when images are attached")
+    fun `image-display shortcut is skipped when images are attached`() =
+        runTest {
+            val bridge = FakeConversationSessionBridge()
+            val engine = testEngine(bridge = bridge)
+            val image =
+                ProcessedImage(
+                    base64Data = "YWJj",
+                    mimeType = "image/jpeg",
+                    width = 2,
+                    height = 2,
+                    originalUri = "camera://capture",
+                    displayName = "capture.jpg",
+                )
+
+            engine.sendMessage(
+                agent = testAgent(),
+                userMessage = "show me images of cats",
+                images = listOf(image),
+                onChunk = {},
+                onComplete = {},
+                onError = { message -> throw AssertionError(message) },
+            )
+
+            assertEquals(listOf("show me images of cats"), bridge.sentMessages)
+            assertEquals(listOf(listOf("YWJj")), bridge.sentImageData)
+        }
+
+    @Test
     @DisplayName("fires typing after session setup before native send")
     fun `fires typing after session setup before native send`() =
         runTest {
@@ -161,7 +231,7 @@ class AgentConversationEngineTest {
 
             val field = AgentConversationEngine::class.java.getDeclaredField("activeSessionKey")
             field.isAccessible = true
-            val sessionKeyText = field.get(engine).toString()
+            val sessionKeyText = field.get(engine)?.toString().orEmpty()
             assertFalse(sessionKeyText.contains(secret))
             assertEquals(listOf(secret), bridge.startedApiKeys)
         }
@@ -386,6 +456,84 @@ class AgentConversationEngineTest {
             assertEquals(firstAgentPrompt, engine.getHistory(firstAgent.id).first().content)
         }
 
+    @Test
+    @DisplayName("isolates session and history per conversation")
+    fun `isolates session and history per conversation`() =
+        runTest {
+            val bridge = FakeConversationSessionBridge()
+            val engine = testEngine(bridge = bridge)
+            val agent = testAgent()
+
+            engine.sendMessage(
+                agent = agent,
+                userMessage = "first chat question",
+                conversationId = "chat-a",
+                onChunk = {},
+                onComplete = {},
+                onError = { message -> throw AssertionError(message) },
+            )
+            engine.sendMessage(
+                agent = agent,
+                userMessage = "second chat question",
+                conversationId = "chat-b",
+                onChunk = {},
+                onComplete = {},
+                onError = { message -> throw AssertionError(message) },
+            )
+
+            assertEquals(2, bridge.startCount)
+            assertEquals(listOf("first chat question", "second chat question"), bridge.sentMessages)
+            assertTrue(
+                engine.getHistory(agent.id, conversationId = "chat-a")
+                    .any { message -> message.content == "first chat question" },
+            )
+            assertFalse(
+                engine.getHistory(agent.id, conversationId = "chat-a")
+                    .any { message -> message.content == "second chat question" },
+            )
+            assertTrue(
+                engine.getHistory(agent.id, conversationId = "chat-b")
+                    .any { message -> message.content == "second chat question" },
+            )
+            assertFalse(
+                engine.getHistory(agent.id, conversationId = "chat-b")
+                    .any { message -> message.content == "first chat question" },
+            )
+        }
+
+    @Test
+    @DisplayName("replacing another conversation's history keeps the active session")
+    fun `replacing another conversation's history keeps the active session`() =
+        runTest {
+            val bridge = FakeConversationSessionBridge()
+            val engine = testEngine(bridge = bridge)
+            val agent = testAgent()
+
+            engine.sendMessage(
+                agent = agent,
+                userMessage = "first chat question",
+                conversationId = "chat-a",
+                onChunk = {},
+                onComplete = {},
+                onError = { message -> throw AssertionError(message) },
+            )
+            engine.replaceHistory(
+                agent = agent,
+                messages = listOf(ConversationMessage(role = "user", content = "background history")),
+                conversationId = "chat-b",
+            )
+            engine.sendMessage(
+                agent = agent,
+                userMessage = "follow up",
+                conversationId = "chat-a",
+                onChunk = {},
+                onComplete = {},
+                onError = { message -> throw AssertionError(message) },
+            )
+
+            assertEquals(1, bridge.startCount)
+        }
+
     private fun testEngine(
         apiKeyRepository: ApiKeyRepository = TestApiKeyRepository(),
         bridge: ConversationSessionBridge = FakeConversationSessionBridge(),
@@ -512,6 +660,8 @@ private class FakeConversationSessionBridge(
         private set
 
     val sentMessages = mutableListOf<String>()
+    val sentImageData = mutableListOf<List<String>>()
+    val sentMimeTypes = mutableListOf<List<String>>()
     val startedPrompts = mutableListOf<String>()
     val startedApiKeys = mutableListOf<String?>()
     val startedThinkingLevels = mutableListOf<String?>()
@@ -547,6 +697,8 @@ private class FakeConversationSessionBridge(
     ) {
         events?.add("send")
         sentMessages += message
+        sentImageData += imageData
+        sentMimeTypes += mimeTypes
         history += ConversationSeedMessage(role = "user", content = message)
         listener.onResponseChunk("Hel")
         afterFirstChunk?.invoke()

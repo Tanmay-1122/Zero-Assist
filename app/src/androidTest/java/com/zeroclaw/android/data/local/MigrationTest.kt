@@ -452,6 +452,34 @@ class MigrationTest {
         }
     }
 
+    /**
+     * Verifies migration 32 to 33 adds conversation ownership to terminal entries.
+     */
+    @Test
+    fun migrate_32_to_33_addsConversationIdToTerminalEntries() {
+        helper.createDatabase(TEST_DB, 32).close()
+        val db =
+            helper.runMigrationsAndValidate(
+                TEST_DB,
+                33,
+                true,
+                ZeroClawDatabase.MIGRATIONS[31],
+            )
+        val columns = queryColumnNames(db, "terminal_entries")
+        val indexes = queryIndexNames(db)
+        db.close()
+
+        assert(columns.contains("conversation_id")) {
+            "Migration 32->33 should add conversation_id to terminal_entries"
+        }
+        assert(columns.contains("content")) {
+            "Migration 32->33 should preserve existing terminal_entries columns"
+        }
+        assert(indexes.contains("index_terminal_entries_conversation_id")) {
+            "Migration 32->33 should add the conversation_id index"
+        }
+    }
+
     private fun queryTableNames(db: androidx.sqlite.db.SupportSQLiteDatabase): Set<String> {
         val cursor =
             db.query(

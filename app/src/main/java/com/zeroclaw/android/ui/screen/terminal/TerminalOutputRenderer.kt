@@ -10,17 +10,32 @@ package com.zeroclaw.android.ui.screen.terminal
 
 import androidx.compose.animation.core.animateFloatAsState
 import androidx.compose.animation.core.tween
+import androidx.compose.foundation.BorderStroke
 import androidx.compose.foundation.ExperimentalFoundationApi
-import androidx.compose.foundation.border
+import androidx.compose.foundation.background
 import androidx.compose.foundation.combinedClickable
-import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.Arrangement
+import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.Column
-import androidx.compose.foundation.layout.fillMaxWidth
-import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.Row
-import androidx.compose.ui.Alignment
+import androidx.compose.foundation.layout.Spacer
+import androidx.compose.foundation.layout.fillMaxWidth
+import androidx.compose.foundation.layout.height
+import androidx.compose.foundation.layout.heightIn
+import androidx.compose.foundation.layout.padding
+import androidx.compose.foundation.layout.size
+import androidx.compose.foundation.layout.width
+import androidx.compose.foundation.shape.CircleShape
 import androidx.compose.foundation.shape.RoundedCornerShape
+import androidx.compose.material.icons.Icons
+import androidx.compose.material.icons.outlined.ErrorOutline
+import androidx.compose.material.icons.outlined.Image
+import androidx.compose.material.icons.outlined.Terminal
+import androidx.compose.material3.Button
+import androidx.compose.material3.ButtonDefaults
+import androidx.compose.material3.CircularProgressIndicator
+import androidx.compose.material3.HorizontalDivider
+import androidx.compose.material3.Icon
 import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.Surface
 import androidx.compose.material3.Text
@@ -30,23 +45,32 @@ import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
 import androidx.compose.runtime.setValue
+import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.alpha
+import androidx.compose.ui.draw.clip
+import androidx.compose.ui.graphics.Color
+import androidx.compose.ui.layout.ContentScale
+import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.semantics.contentDescription
 import androidx.compose.ui.semantics.semantics
 import androidx.compose.ui.text.SpanStyle
 import androidx.compose.ui.text.buildAnnotatedString
-import androidx.compose.ui.text.font.FontStyle
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.withStyle
-import androidx.compose.ui.platform.LocalContext
+import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
+import androidx.compose.ui.unit.sp
+import coil3.compose.SubcomposeAsyncImage
 import com.zeroclaw.android.ui.component.MarkdownText
-import com.zeroclaw.android.ui.theme.InlineTerminalError
 import com.zeroclaw.android.ui.theme.TerminalTypography
+import com.zeroclaw.android.util.LocalPowerSaveMode
 import kotlinx.coroutines.delay
 import org.json.JSONArray
 import org.json.JSONObject
+import java.text.SimpleDateFormat
+import java.util.Date
+import java.util.Locale
 
 /** Horizontal padding inside each terminal block. */
 private const val BLOCK_HORIZONTAL_PADDING_DP = 12
@@ -54,11 +78,8 @@ private const val BLOCK_HORIZONTAL_PADDING_DP = 12
 /** Vertical padding inside each terminal block. */
 private const val BLOCK_VERTICAL_PADDING_DP = 8
 
-/** Corner radius for structured output containers. */
-private const val STRUCTURED_CORNER_DP = 8
-
-/** Border width for structured output containers. */
-private const val STRUCTURED_BORDER_DP = 1
+/** Size of the decorative assistant avatar shown beside agent blocks. */
+private const val ASSISTANT_AVATAR_DP = 24
 
 /** Indentation spaces for pretty-printed JSON. */
 private const val JSON_INDENT_SPACES = 2
@@ -73,10 +94,11 @@ private const val KEY_SESSION_COST = "session_cost_usd"
  * Renders a single [TerminalBlock] in the terminal scrollback.
  *
  * Each block variant has its own visual style: input lines show a
- * prompt prefix, responses use rendered markdown, structured output
- * renders formatted JSON, errors are highlighted in red, and system
- * messages appear dimmed. All blocks support long-press to copy via
- * [onCopy] and expose merged accessibility semantics.
+ * gradient user bubble, responses render markdown inside an assistant card
+ * with an avatar badge, structured output renders formatted JSON, errors are
+ * highlighted inside an error card, and system messages appear as subtle
+ * pills. All blocks support long-press to copy via [onCopy] and expose merged
+ * accessibility semantics.
  *
  * @param block The terminal block to render.
  * @param onCopy Callback invoked with the copyable text on long-press.
@@ -100,7 +122,23 @@ fun TerminalBlockItem(
 }
 
 /**
- * Renders a user input block with a `> ` prompt prefix.
+ * Formats a block timestamp as a short 24-hour clock label.
+ *
+ * @param timestamp Epoch milliseconds.
+ * @return `HH:mm`, or null when the timestamp is missing/invalid.
+ */
+private val blockTimeFormat =
+    ThreadLocal.withInitial { SimpleDateFormat("HH:mm", Locale.getDefault()) }
+
+private fun formatBlockTimestamp(timestamp: Long): String? {
+    if (timestamp <= 0L) return null
+    return runCatching {
+        blockTimeFormat.get()?.format(Date(timestamp))
+    }.getOrNull()
+}
+
+/**
+ * Renders a user input block as a flat, right-aligned neutral bubble.
  *
  * @param block The input block to render.
  * @param onCopy Callback invoked with the input text on long-press.
@@ -115,18 +153,23 @@ private fun InputBlock(
 ) {
     val isCommand = block.text.startsWith("/")
     val description = if (isCommand) "Command: ${block.text}" else "Message: ${block.text}"
+    val contentColor = MaterialTheme.colorScheme.onSurface
+    val mutedColor = MaterialTheme.colorScheme.onSurfaceVariant
+    val shape = RoundedCornerShape(topStart = 12.dp, topEnd = 12.dp, bottomStart = 12.dp, bottomEnd = 4.dp)
+    val timestamp = remember(block.timestamp) { formatBlockTimestamp(block.timestamp) }
 
     Row(
-        modifier = modifier.fillMaxWidth().padding(vertical = 4.dp),
+        modifier = modifier.fillMaxWidth().padding(vertical = 5.dp),
         horizontalArrangement = Arrangement.End,
     ) {
         Surface(
-            color = MaterialTheme.colorScheme.primary,
-            shape = RoundedCornerShape(topStart = 18.dp, topEnd = 18.dp, bottomStart = 18.dp, bottomEnd = 4.dp),
-            shadowElevation = 2.dp,
+            color = MaterialTheme.colorScheme.surfaceContainerHigh,
+            contentColor = contentColor,
+            shape = shape,
+            border = BorderStroke(1.dp, MaterialTheme.colorScheme.outline.copy(alpha = 0.20f)),
             modifier =
                 Modifier
-                    .fillMaxWidth(0.80f)
+                    .fillMaxWidth(0.84f)
                     .combinedClickable(
                         onClick = {},
                         onLongClick = { onCopy(block.text) },
@@ -136,18 +179,73 @@ private fun InputBlock(
         ) {
             Column(
                 modifier = Modifier.padding(horizontal = 14.dp, vertical = 10.dp),
+                verticalArrangement = Arrangement.spacedBy(6.dp),
             ) {
                 Text(
                     text = block.text,
                     style = MaterialTheme.typography.bodyLarge,
-                    color = MaterialTheme.colorScheme.onPrimary,
+                    color = contentColor,
                 )
-                for (imageName in block.imageNames) {
+                if (block.imageUris.isNotEmpty()) {
+                    Column(verticalArrangement = Arrangement.spacedBy(6.dp)) {
+                        block.imageUris.forEachIndexed { index, uri ->
+                            val label =
+                                block.imageNames.getOrNull(index)
+                                    ?: uri.substringAfterLast('/').ifBlank { "Image" }
+                            SubcomposeAsyncImage(
+                                model = uri,
+                                contentDescription = label,
+                                contentScale = ContentScale.Fit,
+                                modifier =
+                                    Modifier
+                                        .fillMaxWidth()
+                                        .heightIn(min = 120.dp, max = 240.dp)
+                                        .clip(RoundedCornerShape(8.dp)),
+                                loading = {
+                                    Box(
+                                        modifier =
+                                            Modifier
+                                                .fillMaxWidth()
+                                                .height(120.dp),
+                                        contentAlignment = Alignment.Center,
+                                    ) {
+                                        CircularProgressIndicator(
+                                            modifier = Modifier.size(20.dp),
+                                            color = mutedColor,
+                                            strokeWidth = 2.dp,
+                                        )
+                                    }
+                                },
+                                error = {
+                                    Box(
+                                        modifier = Modifier.fillMaxWidth(),
+                                        contentAlignment = Alignment.CenterStart,
+                                    ) {
+                                        InputImageNameChip(
+                                            imageName = label,
+                                            contentColor = mutedColor,
+                                        )
+                                    }
+                                },
+                            )
+                        }
+                    }
+                } else if (block.imageNames.isNotEmpty()) {
+                    Column(verticalArrangement = Arrangement.spacedBy(4.dp)) {
+                        for (imageName in block.imageNames) {
+                            InputImageNameChip(
+                                imageName = imageName,
+                                contentColor = mutedColor,
+                            )
+                        }
+                    }
+                }
+                if (timestamp != null) {
                     Text(
-                        text = "📷 Attached: $imageName",
+                        text = timestamp,
                         style = MaterialTheme.typography.labelSmall,
-                        color = MaterialTheme.colorScheme.onPrimary.copy(alpha = 0.85f),
-                        modifier = Modifier.padding(top = 4.dp),
+                        color = mutedColor.copy(alpha = 0.80f),
+                        modifier = Modifier.align(Alignment.End),
                     )
                 }
             }
@@ -156,7 +254,41 @@ private fun InputBlock(
 }
 
 /**
- * Renders an agent response block with markdown formatting.
+ * Compact filename chip used when an attached image preview cannot be loaded.
+ */
+@Composable
+private fun InputImageNameChip(
+    imageName: String,
+    contentColor: Color,
+    modifier: Modifier = Modifier,
+) {
+    Row(
+        verticalAlignment = Alignment.CenterVertically,
+        horizontalArrangement = Arrangement.spacedBy(5.dp),
+        modifier =
+            modifier
+                .clip(RoundedCornerShape(6.dp))
+                .background(MaterialTheme.colorScheme.surface.copy(alpha = 0.55f))
+                .padding(horizontal = 8.dp, vertical = 3.dp),
+    ) {
+        Icon(
+            imageVector = Icons.Outlined.Image,
+            contentDescription = null,
+            tint = contentColor,
+            modifier = Modifier.size(13.dp),
+        )
+        Text(
+            text = imageName,
+            style = MaterialTheme.typography.labelSmall,
+            color = contentColor,
+            maxLines = 1,
+            overflow = TextOverflow.Ellipsis,
+        )
+    }
+}
+
+/**
+ * Renders an agent response block inside a flat assistant card with markdown formatting.
  *
  * @param block The response block to render.
  * @param onCopy Callback invoked with the response content on long-press.
@@ -169,27 +301,33 @@ private fun ResponseBlock(
     onCopy: (String) -> Unit,
     modifier: Modifier = Modifier,
 ) {
+    val shape = RoundedCornerShape(topStart = 4.dp, topEnd = 12.dp, bottomStart = 12.dp, bottomEnd = 12.dp)
+    val timestamp = remember(block.timestamp) { formatBlockTimestamp(block.timestamp) }
+
     Row(
-        modifier = modifier.fillMaxWidth().padding(vertical = 4.dp),
+        modifier = modifier.fillMaxWidth().padding(vertical = 6.dp),
         horizontalArrangement = Arrangement.Start,
+        verticalAlignment = Alignment.Top,
     ) {
+        AssistantAvatarBadge(
+            modifier = Modifier.padding(top = 2.dp).size(ASSISTANT_AVATAR_DP.dp),
+        )
+        Spacer(modifier = Modifier.width(8.dp))
         Surface(
-            color = MaterialTheme.colorScheme.surfaceVariant.copy(alpha = 0.95f),
-            shape = RoundedCornerShape(topStart = 18.dp, topEnd = 18.dp, bottomStart = 4.dp, bottomEnd = 18.dp),
-            border = androidx.compose.foundation.BorderStroke(
-                width = 1.dp,
-                color = MaterialTheme.colorScheme.outlineVariant.copy(alpha = 0.4f),
-            ),
-            shadowElevation = 1.dp,
+            color = MaterialTheme.colorScheme.surfaceVariant,
+            contentColor = MaterialTheme.colorScheme.onSurface,
+            shape = shape,
+            border = BorderStroke(1.dp, MaterialTheme.colorScheme.outline.copy(alpha = 0.15f)),
             modifier =
                 Modifier
-                    .fillMaxWidth(0.88f)
+                    .weight(1f)
                     .semantics(mergeDescendants = true) {
                         contentDescription = block.content
                     },
         ) {
             Column(
-                modifier = Modifier.padding(horizontal = 14.dp, vertical = 10.dp),
+                modifier = Modifier.padding(horizontal = 14.dp, vertical = 12.dp),
+                verticalArrangement = Arrangement.spacedBy(6.dp),
             ) {
                 MarkdownText(
                     markdown = block.content,
@@ -198,6 +336,14 @@ private fun ResponseBlock(
                     onLongClick = { onCopy(block.content) },
                     modifier = Modifier.fillMaxWidth(),
                 )
+                if (timestamp != null) {
+                    Text(
+                        text = timestamp,
+                        style = MaterialTheme.typography.labelSmall,
+                        color = MaterialTheme.colorScheme.onSurfaceVariant.copy(alpha = 0.80f),
+                        modifier = Modifier.align(Alignment.End),
+                    )
+                }
             }
         }
     }
@@ -221,40 +367,73 @@ private fun StructuredBlock(
     onCopy: (String) -> Unit,
     modifier: Modifier = Modifier,
 ) {
-    val borderColor = MaterialTheme.colorScheme.outlineVariant
+    val primary = MaterialTheme.colorScheme.primary
     val formattedContent = remember(block.json) { formatStructuredJson(block.json) }
+    val shape = RoundedCornerShape(10.dp)
 
     Row(
-        modifier = modifier.fillMaxWidth(),
+        modifier = modifier.fillMaxWidth().padding(vertical = 6.dp),
         horizontalArrangement = Arrangement.Start,
+        verticalAlignment = Alignment.Top,
     ) {
+        AssistantAvatarBadge(
+            modifier = Modifier.padding(top = 2.dp).size(ASSISTANT_AVATAR_DP.dp),
+        )
+        Spacer(modifier = Modifier.width(8.dp))
         Surface(
             color = MaterialTheme.colorScheme.surfaceVariant,
-            shape = RoundedCornerShape(12.dp),
+            contentColor = MaterialTheme.colorScheme.onSurface,
+            shape = shape,
+            border = BorderStroke(1.dp, MaterialTheme.colorScheme.outline.copy(alpha = 0.15f)),
             modifier =
                 Modifier
-                    .fillMaxWidth(0.86f)
-                    .border(
-                        width = STRUCTURED_BORDER_DP.dp,
-                        color = borderColor,
-                        shape = RoundedCornerShape(12.dp),
-                    ).combinedClickable(
+                    .weight(1f)
+                    .combinedClickable(
                         onClick = {},
                         onLongClick = { onCopy(block.json) },
                     ).semantics(mergeDescendants = true) {
                         contentDescription = formattedContent
                     },
         ) {
-            Text(
-                text = formattedContent,
-                style = TerminalTypography.bodySmall,
-                color = MaterialTheme.colorScheme.onSurfaceVariant,
-                modifier =
-                    Modifier.padding(
-                        horizontal = BLOCK_HORIZONTAL_PADDING_DP.dp,
-                        vertical = BLOCK_VERTICAL_PADDING_DP.dp,
-                    ),
-            )
+            Column(modifier = Modifier.clip(shape)) {
+                Row(
+                    verticalAlignment = Alignment.CenterVertically,
+                    horizontalArrangement = Arrangement.spacedBy(6.dp),
+                    modifier =
+                        Modifier
+                            .fillMaxWidth()
+                            .background(MaterialTheme.colorScheme.surface.copy(alpha = 0.45f))
+                            .padding(horizontal = BLOCK_HORIZONTAL_PADDING_DP.dp, vertical = 8.dp),
+                ) {
+                    Icon(
+                        imageVector = Icons.Outlined.Terminal,
+                        contentDescription = null,
+                        tint = primary,
+                        modifier = Modifier.size(14.dp),
+                    )
+                    Text(
+                        text = "Output",
+                        style = MaterialTheme.typography.labelSmall,
+                        fontWeight = FontWeight.SemiBold,
+                        letterSpacing = 0.8.sp,
+                        color = MaterialTheme.colorScheme.onSurfaceVariant,
+                    )
+                }
+                HorizontalDivider(
+                    thickness = 1.dp,
+                    color = MaterialTheme.colorScheme.outline.copy(alpha = 0.15f),
+                )
+                Text(
+                    text = formattedContent,
+                    style = TerminalTypography.bodySmall,
+                    color = MaterialTheme.colorScheme.onSurface,
+                    modifier =
+                        Modifier.padding(
+                            horizontal = BLOCK_HORIZONTAL_PADDING_DP.dp,
+                            vertical = BLOCK_VERTICAL_PADDING_DP.dp + 4.dp,
+                        ),
+                )
+            }
         }
     }
 }
@@ -266,7 +445,7 @@ private const val ERROR_AUTO_DISMISS_MS = 7_000L
 private const val ERROR_FADE_DURATION_MS = 1_000
 
 /**
- * Renders an error block with red text and an "Error: " prefix.
+ * Renders an error block inside an error-toned card with an icon and optional action.
  *
  * Automatically fades out and collapses after [ERROR_AUTO_DISMISS_MS]
  * so transient API errors don't clutter the terminal permanently.
@@ -298,13 +477,22 @@ private fun ErrorBlock(
         }
     }
 
+    val isPowerSave = LocalPowerSaveMode.current
     val alpha by animateFloatAsState(
         targetValue = if (fading) 0f else 1f,
-        animationSpec = tween(durationMillis = ERROR_FADE_DURATION_MS),
+        animationSpec =
+            if (isPowerSave) {
+                tween(0)
+            } else {
+                tween(durationMillis = ERROR_FADE_DURATION_MS)
+            },
         label = "errorFade",
     )
 
     val context = LocalContext.current
+    val error = MaterialTheme.colorScheme.error
+    val contentColor = MaterialTheme.colorScheme.onErrorContainer
+    val shape = RoundedCornerShape(10.dp)
 
     Column(
         modifier =
@@ -316,34 +504,85 @@ private fun ErrorBlock(
                     onLongClick = { onCopy(block.message) },
                 ).semantics(mergeDescendants = true) {
                     contentDescription = "Error: ${block.message}"
-                }.padding(
-                    horizontal = BLOCK_HORIZONTAL_PADDING_DP.dp,
-                    vertical = BLOCK_VERTICAL_PADDING_DP.dp,
-                ),
+                }.padding(vertical = 6.dp),
     ) {
-        Text(
-            text = "Error: ${block.message}",
-            style = TerminalTypography.bodyMedium,
-            color = InlineTerminalError,
-            fontWeight = FontWeight.Bold,
-        )
-        if (hasAction) {
-            androidx.compose.material3.Button(
-                onClick = {
-                    context.startActivity(
-                        android.content.Intent(android.provider.Settings.ACTION_ACCESSIBILITY_SETTINGS),
-                    )
-                },
-                modifier = Modifier.padding(top = 8.dp),
+        Surface(
+            color = MaterialTheme.colorScheme.errorContainer,
+            contentColor = contentColor,
+            shape = shape,
+            border = BorderStroke(1.dp, error.copy(alpha = 0.35f)),
+            modifier = Modifier.fillMaxWidth(),
+        ) {
+            Column(
+                modifier = Modifier.padding(horizontal = 12.dp, vertical = 12.dp),
+                verticalArrangement = Arrangement.spacedBy(10.dp),
             ) {
-                Text(block.actionLabel!!)
+                Row(
+                    verticalAlignment = Alignment.Top,
+                    horizontalArrangement = Arrangement.spacedBy(10.dp),
+                ) {
+                    Box(
+                        modifier =
+                            Modifier
+                                .size(24.dp)
+                                .clip(CircleShape)
+                                .background(error.copy(alpha = 0.14f)),
+                        contentAlignment = Alignment.Center,
+                    ) {
+                        Icon(
+                            imageVector = Icons.Outlined.ErrorOutline,
+                            contentDescription = null,
+                            tint = error,
+                            modifier = Modifier.size(15.dp),
+                        )
+                    }
+                    Column(
+                        modifier = Modifier.weight(1f),
+                        verticalArrangement = Arrangement.spacedBy(2.dp),
+                    ) {
+                        Text(
+                            text =
+                                buildAnnotatedString {
+                                    withStyle(
+                                        SpanStyle(
+                                            color = error,
+                                            fontWeight = FontWeight.SemiBold,
+                                        ),
+                                    ) {
+                                        append("Error: ")
+                                    }
+                                    append(block.message)
+                                },
+                            style = MaterialTheme.typography.bodyMedium,
+                            color = contentColor,
+                        )
+                    }
+                }
+                if (hasAction) {
+                    Button(
+                        onClick = {
+                            context.startActivity(
+                                android.content.Intent(android.provider.Settings.ACTION_ACCESSIBILITY_SETTINGS),
+                            )
+                        },
+                        colors =
+                            ButtonDefaults.buttonColors(
+                                containerColor = error,
+                                contentColor = MaterialTheme.colorScheme.onError,
+                            ),
+                        shape = RoundedCornerShape(8.dp),
+                        modifier = Modifier.align(Alignment.End),
+                    ) {
+                        Text(block.actionLabel!!)
+                    }
+                }
             }
         }
     }
 }
 
 /**
- * Renders a system message block in dimmed outline colour.
+ * Renders a system message block as a subtle centered pill.
  *
  * @param block The system block to render.
  * @param onCopy Callback invoked with the system message text on long-press.
@@ -356,31 +595,46 @@ private fun SystemBlock(
     onCopy: (String) -> Unit,
     modifier: Modifier = Modifier,
 ) {
+    val pillShape = RoundedCornerShape(50)
     Row(
-        modifier = modifier.fillMaxWidth().padding(vertical = 6.dp),
+        modifier = modifier.fillMaxWidth().padding(vertical = 4.dp),
         horizontalArrangement = Arrangement.Center,
     ) {
         Surface(
-            color = MaterialTheme.colorScheme.surfaceVariant.copy(alpha = 0.65f),
-            shape = RoundedCornerShape(16.dp),
-            border = androidx.compose.foundation.BorderStroke(
-                width = 1.dp,
-                color = MaterialTheme.colorScheme.outlineVariant.copy(alpha = 0.35f),
-            ),
-            modifier = Modifier
-                .combinedClickable(
-                    onClick = {},
-                    onLongClick = { onCopy(block.text) },
-                ).semantics(mergeDescendants = true) {
-                    contentDescription = block.text
-                },
+            color = MaterialTheme.colorScheme.surfaceVariant.copy(alpha = 0.55f),
+            shape = pillShape,
+            border =
+                BorderStroke(
+                    width = 1.dp,
+                    color = MaterialTheme.colorScheme.outline.copy(alpha = 0.15f),
+                ),
+            modifier =
+                Modifier
+                    .combinedClickable(
+                        onClick = {},
+                        onLongClick = { onCopy(block.text) },
+                    ).semantics(mergeDescendants = true) {
+                        contentDescription = block.text
+                    },
         ) {
-            Text(
-                text = block.text,
-                style = MaterialTheme.typography.labelSmall,
-                color = MaterialTheme.colorScheme.onSurfaceVariant,
-                modifier = Modifier.padding(horizontal = 14.dp, vertical = 6.dp),
-            )
+            Row(
+                verticalAlignment = Alignment.CenterVertically,
+                horizontalArrangement = Arrangement.spacedBy(6.dp),
+                modifier = Modifier.padding(horizontal = 12.dp, vertical = 6.dp),
+            ) {
+                Box(
+                    modifier =
+                        Modifier
+                            .size(4.dp)
+                            .clip(CircleShape)
+                            .background(MaterialTheme.colorScheme.onSurfaceVariant.copy(alpha = 0.60f)),
+                )
+                Text(
+                    text = block.text,
+                    style = MaterialTheme.typography.labelSmall,
+                    color = MaterialTheme.colorScheme.onSurfaceVariant,
+                )
+            }
         }
     }
 }

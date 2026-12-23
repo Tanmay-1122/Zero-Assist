@@ -41,7 +41,6 @@ import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.getValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
-import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.res.painterResource
 import androidx.compose.ui.text.font.FontFamily
 import androidx.compose.ui.unit.dp
@@ -49,6 +48,7 @@ import androidx.compose.ui.viewinterop.AndroidView
 import androidx.lifecycle.compose.collectAsStateWithLifecycle
 import androidx.lifecycle.viewmodel.compose.viewModel
 import com.zeroclaw.android.data.model.CanvasFrame
+import com.zeroclaw.android.ui.theme.AppSuccess
 import com.zeroclaw.android.ui.theme.JetBrainsMonoFamily
 import org.commonmark.parser.Parser
 import org.commonmark.renderer.html.HtmlRenderer
@@ -175,7 +175,12 @@ private fun CanvasHeader(
                     verticalAlignment = Alignment.CenterVertically,
                     modifier = Modifier.padding(top = 4.dp),
                 ) {
-                    val statusColor = if (isConnected) Color.Green else Color.Gray
+                    val statusColor =
+                        if (isConnected) {
+                            AppSuccess
+                        } else {
+                            MaterialTheme.colorScheme.onSurfaceVariant
+                        }
                     Box(
                         modifier = Modifier
                             .width(8.dp)

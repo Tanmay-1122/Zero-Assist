@@ -45,6 +45,9 @@ internal object AppOwnedToolPolicy {
             "termux_run",
             "sandbox_execute",
             "sandbox_manage_process",
+            "account_browser",
+            "account_desktop",
+            "linux_desktop",
             "device_control",
         )
 

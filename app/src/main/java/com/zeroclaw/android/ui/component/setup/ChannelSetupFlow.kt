@@ -57,6 +57,7 @@ import com.zeroclaw.android.data.validation.ValidationResult
 import com.zeroclaw.android.model.ChannelFieldSpec
 import com.zeroclaw.android.model.ChannelType
 import com.zeroclaw.android.model.FieldInputType
+import com.zeroclaw.android.ui.component.ChannelIcon
 import com.zeroclaw.android.ui.theme.ZeroClawTheme
 
 /** Standard vertical spacing between major sections. */
@@ -128,10 +129,18 @@ fun ChannelSetupFlow(
 
         Spacer(modifier = Modifier.height(ElementSpacing))
 
-        Text(
-            text = step.title,
-            style = MaterialTheme.typography.headlineSmall,
-        )
+        Row(verticalAlignment = Alignment.CenterVertically) {
+            ChannelIcon(
+                type = spec.channelType,
+                size = 28.dp,
+            )
+            Spacer(modifier = Modifier.width(10.dp))
+            Text(
+                text = step.title,
+                style = MaterialTheme.typography.headlineSmall,
+                modifier = Modifier.weight(1f),
+            )
+        }
 
         Spacer(modifier = Modifier.height(SectionSpacing))
 

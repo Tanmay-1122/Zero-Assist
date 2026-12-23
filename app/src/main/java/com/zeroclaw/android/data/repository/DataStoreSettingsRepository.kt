@@ -27,11 +27,16 @@ import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.flow.Flow
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.combine
+import kotlinx.coroutines.flow.flowOn
 import kotlinx.coroutines.flow.map
 import kotlinx.coroutines.launch
+import kotlinx.coroutines.withContext
 
 /** Name for the EncryptedSharedPreferences file storing secret settings. */
 private const val SECURE_SETTINGS_PREFS = "secure_settings"
+
+internal val KEY_COMPOSIO_ENABLED = booleanPreferencesKey("composio_enabled")
+internal val KEY_COMPOSIO_ACCOUNT = booleanPreferencesKey("composio_account_selected")
 
 /**
  * [SettingsRepository] implementation backed by Jetpack DataStore Preferences.
@@ -49,8 +54,11 @@ class DataStoreSettingsRepository(
     private val context: Context,
     private val settingsDataStore: DataStore<Preferences>,
 ) : SettingsRepository {
-    private val securePrefs: SharedPreferences =
+    // Keystore-backed preferences creation is expensive (~100ms+); defer it
+    // until the settings flow is collected off the main thread.
+    private val securePrefs: SharedPreferences by lazy {
         SecurePrefsProvider.create(context, SECURE_SETTINGS_PREFS).first
+    }
 
     private val secureRevision = MutableStateFlow(0)
 
@@ -135,7 +143,7 @@ class DataStoreSettingsRepository(
             secureRevision,
         ) { prefs, _ ->
             mapPrefsToSettings(prefs)
-        }
+        }.flowOn(Dispatchers.IO)
 
     @Suppress("CognitiveComplexMethod", "CyclomaticComplexMethod", "LongMethod")
     private fun mapPrefsToSettings(prefs: Preferences): AppSettings =
@@ -200,7 +208,6 @@ class DataStoreSettingsRepository(
             tunnelCustomUrlPattern = prefs[KEY_TUNNEL_CUSTOM_PATTERN] ?: "",
             gatewayRequirePairing = prefs[KEY_GW_REQUIRE_PAIRING] ?: false,
             gatewayAllowPublicBind = prefs[KEY_GW_ALLOW_PUBLIC] ?: false,
-            gatewayWebDistDir = prefs[KEY_GW_WEB_DIST_DIR] ?: "",
             gatewayPairedTokens = securePrefs.getString(SEC_GW_PAIRED_TOKENS, "") ?: "",
             gatewayPairRateLimit =
                 prefs[KEY_GW_PAIR_RATE]
@@ -241,6 +248,7 @@ class DataStoreSettingsRepository(
                 prefs[KEY_MEMORY_KEYWORD_WEIGHT]
                     ?: AppSettings.DEFAULT_KEYWORD_WEIGHT,
             composioEnabled = prefs[KEY_COMPOSIO_ENABLED] ?: false,
+            composioAccountSelected = prefs[KEY_COMPOSIO_ACCOUNT] ?: false,
             composioApiKey = securePrefs.getString(SEC_COMPOSIO_API_KEY, "") ?: "",
             composioEntityId = prefs[KEY_COMPOSIO_ENTITY_ID] ?: "default",
             mcpEnabled = prefs[KEY_MCP_ENABLED] ?: false,
@@ -269,6 +277,7 @@ class DataStoreSettingsRepository(
                 prefs[KEY_PLUGIN_SYNC_INTERVAL]
                     ?: AppSettings.DEFAULT_PLUGIN_SYNC_INTERVAL,
             lastPluginSyncTimestamp = prefs[KEY_LAST_PLUGIN_SYNC] ?: 0L,
+            proactiveRoutinesEnabled = prefs[KEY_PROACTIVE_ROUTINES_ENABLED] ?: false,
             stripThinkingTags = prefs[KEY_STRIP_THINKING_TAGS] ?: false,
             terminalAutoDelegateEnabled = prefs[KEY_TERMINAL_AUTO_DELEGATE_ENABLED] ?: false,
             voiceWakeupRequested = prefs[KEY_VOICE_WAKEUP_REQUESTED] ?: false,
@@ -291,6 +300,17 @@ class DataStoreSettingsRepository(
             termuxPermissionTier = prefs[KEY_TERMUX_PERMISSION_TIER] ?: "MEDIUM",
             termuxShowTerminalLog = prefs[KEY_TERMUX_SHOW_TERMINAL_LOG] ?: true,
             termuxPreApprovedPatterns = prefs[KEY_TERMUX_PRE_APPROVED_PATTERNS] ?: "",
+            prootBrowserEnabled = prefs[KEY_PROOT_BROWSER_ENABLED] ?: false,
+            prootBrowserDistro = prefs[KEY_PROOT_BROWSER_DISTRO] ?: "alpine",
+            prootBrowserBackend = prefs[KEY_PROOT_BROWSER_BACKEND] ?: "agent_browser",
+            prootBrowserSessionName = prefs[KEY_PROOT_BROWSER_SESSION_NAME] ?: "zeroclaw",
+            prootBrowserChromeDriverPort = prefs[KEY_PROOT_BROWSER_CHROME_DRIVER_PORT] ?: 9515,
+            prootBrowserAllowedDomains = prefs[KEY_PROOT_BROWSER_ALLOWED_DOMAINS] ?: "",
+            prootBrowserMaxActionsPerHour = prefs[KEY_PROOT_BROWSER_MAX_ACTIONS_PER_HOUR] ?: 100,
+            accountSandboxEnabled = prefs[KEY_ACCOUNT_SANDBOX_ENABLED] ?: false,
+            accountSandboxAllowedDomains = prefs[KEY_ACCOUNT_SANDBOX_ALLOWED_DOMAINS] ?: "instagram.com",
+            accountSandboxMaxActionsPerHour = prefs[KEY_ACCOUNT_SANDBOX_MAX_ACTIONS_PER_HOUR] ?: 100,
+            linuxDesktopEnabled = prefs[KEY_LINUX_DESKTOP_ENABLED] ?: false,
             webFetchEnabled = prefs[KEY_WEB_FETCH_ENABLED] ?: false,
             webFetchAllowedDomains = prefs[KEY_WEB_FETCH_ALLOWED_DOMAINS] ?: "",
             webFetchBlockedDomains = prefs[KEY_WEB_FETCH_BLOCKED_DOMAINS] ?: "",
@@ -491,8 +511,6 @@ class DataStoreSettingsRepository(
 
     override suspend fun setGatewayAllowPublicBind(allowed: Boolean) = edit { it[KEY_GW_ALLOW_PUBLIC] = allowed }
 
-    override suspend fun setGatewayWebDistDir(dir: String) = edit { it[KEY_GW_WEB_DIST_DIR] = dir }
-
     override suspend fun setGatewayPairedTokens(tokens: String) = editSecure(SEC_GW_PAIRED_TOKENS, tokens)
 
     override suspend fun setGatewayPairRateLimit(limit: Int) = edit { it[KEY_GW_PAIR_RATE] = limit }
@@ -528,6 +546,11 @@ class DataStoreSettingsRepository(
     override suspend fun setMemoryKeywordWeight(weight: Float) = edit { it[KEY_MEMORY_KEYWORD_WEIGHT] = weight }
 
     override suspend fun setComposioEnabled(enabled: Boolean) = edit { it[KEY_COMPOSIO_ENABLED] = enabled }
+
+    override suspend fun setComposioAccountConnected(connected: Boolean) = edit {
+        it[KEY_COMPOSIO_ACCOUNT] = connected
+        it[KEY_COMPOSIO_ENABLED] = connected
+    }
 
     override suspend fun setComposioApiKey(key: String) = editSecure(SEC_COMPOSIO_API_KEY, key)
 
@@ -692,21 +715,36 @@ class DataStoreSettingsRepository(
 
     override suspend fun setTermuxPreApprovedPatterns(patterns: String) = edit { it[KEY_TERMUX_PRE_APPROVED_PATTERNS] = patterns }
 
+    override suspend fun setAccountSandboxEnabled(enabled: Boolean) = edit { it[KEY_ACCOUNT_SANDBOX_ENABLED] = enabled }
+
+    override suspend fun setAccountSandboxAllowedDomains(domains: String) = edit { it[KEY_ACCOUNT_SANDBOX_ALLOWED_DOMAINS] = domains }
+
+    override suspend fun setAccountSandboxMaxActionsPerHour(max: Int) = edit { it[KEY_ACCOUNT_SANDBOX_MAX_ACTIONS_PER_HOUR] = max }
+
+    override suspend fun setLinuxDesktopEnabled(enabled: Boolean) = edit { it[KEY_LINUX_DESKTOP_ENABLED] = enabled }
+
+    override suspend fun setProotBrowserEnabled(enabled: Boolean) = edit { it[KEY_PROOT_BROWSER_ENABLED] = enabled }
+
     override suspend fun setMcpEnabled(enabled: Boolean) = edit { it[KEY_MCP_ENABLED] = enabled }
 
     override suspend fun setMcpDeferredLoading(enabled: Boolean) = edit { it[KEY_MCP_DEFERRED_LOADING] = enabled }
 
     override suspend fun setMcpServersJson(json: String) = edit { it[KEY_MCP_SERVERS_JSON] = json }
 
+    override suspend fun setProactiveRoutinesEnabled(enabled: Boolean) =
+        edit { it[KEY_PROACTIVE_ROUTINES_ENABLED] = enabled }
+
     private suspend fun edit(transform: (MutablePreferences) -> Unit) {
         settingsDataStore.edit { prefs -> transform(prefs) }
     }
 
-    private fun editSecure(
+    private suspend fun editSecure(
         key: String,
         value: String,
     ) {
-        securePrefs.edit().putString(key, value).apply()
+        withContext(Dispatchers.IO) {
+            securePrefs.edit().putString(key, value).apply()
+        }
         secureRevision.value++
     }
 
@@ -772,7 +810,6 @@ class DataStoreSettingsRepository(
         val KEY_TUNNEL_CUSTOM_PATTERN = stringPreferencesKey("tunnel_custom_pattern")
         val KEY_GW_REQUIRE_PAIRING = booleanPreferencesKey("gw_require_pairing")
         val KEY_GW_ALLOW_PUBLIC = booleanPreferencesKey("gw_allow_public_bind")
-        val KEY_GW_WEB_DIST_DIR = stringPreferencesKey("gw_web_dist_dir")
         val KEY_GW_PAIR_RATE = intPreferencesKey("gw_pair_rate_limit")
         val KEY_GW_WEBHOOK_RATE = intPreferencesKey("gw_webhook_rate_limit")
         val KEY_GW_IDEMPOTENCY_TTL = intPreferencesKey("gw_idempotency_ttl")
@@ -789,7 +826,6 @@ class DataStoreSettingsRepository(
         val KEY_MEMORY_EMBED_MODEL = stringPreferencesKey("memory_embed_model")
         val KEY_MEMORY_VECTOR_WEIGHT = floatPreferencesKey("memory_vector_weight")
         val KEY_MEMORY_KEYWORD_WEIGHT = floatPreferencesKey("memory_keyword_weight")
-        val KEY_COMPOSIO_ENABLED = booleanPreferencesKey("composio_enabled")
         val KEY_COMPOSIO_ENTITY_ID = stringPreferencesKey("composio_entity_id")
         val KEY_BROWSER_ENABLED = booleanPreferencesKey("browser_enabled")
         val KEY_BROWSER_DOMAINS = stringPreferencesKey("browser_domains")
@@ -821,6 +857,17 @@ class DataStoreSettingsRepository(
         val KEY_TERMUX_PERMISSION_TIER = stringPreferencesKey("termux_permission_tier")
         val KEY_TERMUX_SHOW_TERMINAL_LOG = booleanPreferencesKey("termux_show_terminal_log")
         val KEY_TERMUX_PRE_APPROVED_PATTERNS = stringPreferencesKey("termux_pre_approved_patterns")
+        val KEY_PROOT_BROWSER_ENABLED = booleanPreferencesKey("proot_browser_enabled")
+        val KEY_PROOT_BROWSER_DISTRO = stringPreferencesKey("proot_browser_distro")
+        val KEY_PROOT_BROWSER_BACKEND = stringPreferencesKey("proot_browser_backend")
+        val KEY_PROOT_BROWSER_SESSION_NAME = stringPreferencesKey("proot_browser_session_name")
+        val KEY_PROOT_BROWSER_CHROME_DRIVER_PORT = intPreferencesKey("proot_browser_chrome_driver_port")
+        val KEY_PROOT_BROWSER_ALLOWED_DOMAINS = stringPreferencesKey("proot_browser_allowed_domains")
+        val KEY_PROOT_BROWSER_MAX_ACTIONS_PER_HOUR = intPreferencesKey("proot_browser_max_actions_per_hour")
+        val KEY_ACCOUNT_SANDBOX_ENABLED = booleanPreferencesKey("account_sandbox_enabled")
+        val KEY_ACCOUNT_SANDBOX_ALLOWED_DOMAINS = stringPreferencesKey("account_sandbox_allowed_domains")
+        val KEY_ACCOUNT_SANDBOX_MAX_ACTIONS_PER_HOUR = intPreferencesKey("account_sandbox_max_actions_per_hour")
+        val KEY_LINUX_DESKTOP_ENABLED = booleanPreferencesKey("linux_desktop_enabled")
         val KEY_WEB_FETCH_ENABLED = booleanPreferencesKey("web_fetch_enabled")
         val KEY_WEB_FETCH_ALLOWED_DOMAINS = stringPreferencesKey("web_fetch_allowed_domains")
         val KEY_WEB_FETCH_BLOCKED_DOMAINS = stringPreferencesKey("web_fetch_blocked_domains")
@@ -872,5 +919,6 @@ class DataStoreSettingsRepository(
         val KEY_MCP_ENABLED = booleanPreferencesKey("mcp_enabled")
         val KEY_MCP_DEFERRED_LOADING = booleanPreferencesKey("mcp_deferred_loading")
         val KEY_MCP_SERVERS_JSON = stringPreferencesKey("mcp_servers_json")
+        val KEY_PROACTIVE_ROUTINES_ENABLED = booleanPreferencesKey("proactive_routines_enabled")
     }
 }

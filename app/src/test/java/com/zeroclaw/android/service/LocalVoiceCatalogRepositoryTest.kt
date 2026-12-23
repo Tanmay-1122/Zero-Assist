@@ -19,6 +19,40 @@ import org.junit.jupiter.api.Test
 @DisplayName("LocalVoiceCatalogRepository")
 class LocalVoiceCatalogRepositoryTest {
     @Test
+    fun `phone voice is optional and never replaces a downloaded or imported voice`() {
+        val store = InMemoryLocalVoiceCatalogStore()
+        val catalog = LocalVoiceCatalogRepository(store = store)
+        catalog.offerPhoneVoice("en-IN")
+        assertNull(catalog.selectedVoice())
+        val id = LocalVoiceCatalogRepository.PHONE_VOICE_ID
+        assertEquals("android-tts://en-IN", catalog.voice(id)?.modelUri)
+        assertTrue(catalog.selectVoice(id))
+        assertEquals(id, LocalVoiceCatalogRepository(store = store).selectedVoiceId.value)
+        assertNull(catalog.deleteVoice(id))
+        catalog.selectTextOnly()
+        assertNull(LocalVoiceCatalogRepository(store = store).selectedVoice())
+
+        assertTrue(catalog.importInstalledVoice(importedVoice()))
+        catalog.offerPhoneVoice("en-GB")
+        assertEquals("imported-ready", catalog.selectedVoiceId.value)
+        assertEquals(1, catalog.voices.value.count { it.id == id })
+        catalog.offerPhoneVoice(null)
+        assertNull(catalog.voice(id))
+        assertEquals("imported-ready", catalog.selectedVoiceId.value)
+    }
+
+    @Test
+    fun `losing the offline phone voice returns to text without selecting a different voice`() {
+        val catalog = LocalVoiceCatalogRepository()
+        catalog.offerPhoneVoice("en-US")
+        assertTrue(catalog.selectVoice(LocalVoiceCatalogRepository.PHONE_VOICE_ID))
+        catalog.offerPhoneVoice(null)
+        assertNull(catalog.selectedVoiceId.value)
+        catalog.offerPhoneVoice("fr-FR")
+        assertNull(catalog.voice(LocalVoiceCatalogRepository.PHONE_VOICE_ID))
+    }
+
+    @Test
     fun `default catalog has no installed or selected voice`() {
         val repository = LocalVoiceCatalogRepository()
 

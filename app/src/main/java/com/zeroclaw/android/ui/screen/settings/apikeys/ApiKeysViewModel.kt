@@ -25,6 +25,7 @@ import com.zeroclaw.android.data.oauth.OAuthTokenResult
 import com.zeroclaw.android.data.oauth.OpenAiOAuthManager
 import com.zeroclaw.android.data.remote.ConnectionProber
 import com.zeroclaw.android.data.remote.ModelFetcher
+import com.zeroclaw.android.data.repository.canonicalProviderId
 import com.zeroclaw.android.model.ApiKey
 import com.zeroclaw.android.model.AppSettings
 import com.zeroclaw.android.model.KeyStatus
@@ -254,6 +255,10 @@ class ApiKeysViewModel(
     /**
      * Saves a new API key with the given provider and key value.
      *
+     * Multiple keys may be stored for the same provider. The first key added
+     * for a provider becomes active; subsequent keys are stored as standbys
+     * and can be activated with [setActiveKey].
+     *
      * Updates [saveState] through [SaveState.Saving] to either
      * [SaveState.Saved] on success or [SaveState.Error] on failure.
      * When [model] is non-empty, persists the selected model as the
@@ -274,20 +279,14 @@ class ApiKeysViewModel(
         _saveState.value = SaveState.Saving
         viewModelScope.launch {
             try {
-                val existing = repository.getByProvider(provider)
-                if (existing != null) {
-                    val displayName =
-                        ProviderRegistry.findById(provider)?.displayName ?: provider
-                    _saveState.value =
-                        SaveState.Error("A key for $displayName already exists")
-                    return@launch
-                }
+                val providerKeys = repository.getAllByProvider(provider)
                 repository.save(
                     ApiKey(
                         id = UUID.randomUUID().toString(),
                         provider = provider,
                         key = key,
                         baseUrl = baseUrl,
+                        isActive = providerKeys.none { it.isActive },
                     ),
                 )
                 persistModel(provider, model)
@@ -295,6 +294,30 @@ class ApiKeysViewModel(
                 triggerHotReload()
             } catch (e: Exception) {
                 _saveState.value = SaveState.Error(safeErrorMessage(e))
+            }
+        }
+    }
+
+    /**
+     * Switches the credential used for a provider to the key with [id].
+     *
+     * Any other active key for the same provider is deactivated, and the
+     * daemon is hot-reloaded so the new credential takes effect immediately.
+     *
+     * @param id Identifier of the key to activate.
+     */
+    @Suppress("TooGenericExceptionCaught")
+    fun setActiveKey(id: String) {
+        viewModelScope.launch {
+            try {
+                val key = repository.getById(id) ?: return@launch
+                repository.setActiveKey(key.provider, id)
+                val displayName =
+                    ProviderRegistry.findById(key.provider)?.displayName ?: key.provider
+                _snackbarMessage.value = "Using $displayName key"
+                triggerHotReload()
+            } catch (e: Exception) {
+                _snackbarMessage.value = "Could not switch key: ${safeErrorMessage(e)}"
             }
         }
     }
@@ -693,7 +716,7 @@ class ApiKeysViewModel(
                     _snackbarMessage.value = "No valid OAuth credentials found in file"
                     return@launch
                 }
-                repository.save(apiKey)
+                repository.save(apiKey.copy(isActive = true))
                 _snackbarMessage.value = "Anthropic OAuth credentials imported"
                 triggerHotReload()
             } catch (e: Exception) {
@@ -839,6 +862,7 @@ class ApiKeysViewModel(
                 key = "",
                 refreshToken = tokens.refreshToken,
                 expiresAt = tokens.expiresAt,
+                isActive = true,
             ),
         )
         migrateAgentsToCodex()
@@ -1160,16 +1184,19 @@ class ApiKeysViewModel(
 
 /**
  * Clears or replaces [AppSettings.defaultProvider][com.zeroclaw.android.model.AppSettings.defaultProvider]
- * when the provider key that backs it has been deleted.
+ * when the last key for the default provider has been deleted.
  *
  * This is a package-private suspend function so it can be called from
  * [ApiKeysViewModel] and tested independently without requiring an Android
  * context.
  *
  * If the deleted key's canonical provider ID matches the current default
- * provider, the first remaining key in [keyRepo] is selected as the new
- * default. If no keys remain, both default provider and default model
- * are cleared to empty strings.
+ * provider and no other key for that provider remains, the first remaining
+ * key is selected as the new default. If no keys remain at all, both default
+ * provider and default model are cleared to empty strings.
+ *
+ * When sibling keys for the same provider still exist (multiple credentials
+ * per provider), the default provider is left untouched.
  *
  * @param deletedKey The key that was just removed from [keyRepo].
  * @param keyRepo Repository to query for remaining keys.
@@ -1181,19 +1208,15 @@ internal suspend fun clearDefaultProviderIfNeeded(
     settingsRepo: com.zeroclaw.android.data.repository.SettingsRepository,
 ) {
     val settings = settingsRepo.settings.first()
-    val deletedCanonical =
-        com.zeroclaw.android.data.ProviderRegistry
-            .findById(deletedKey.provider)
-            ?.id
-            ?: deletedKey.provider.lowercase()
-    val defaultCanonical =
-        com.zeroclaw.android.data.ProviderRegistry
-            .findById(settings.defaultProvider)
-            ?.id
-            ?: settings.defaultProvider.lowercase()
+    val deletedCanonical = canonicalProviderId(deletedKey.provider)
+    val defaultCanonical = canonicalProviderId(settings.defaultProvider)
     if (deletedCanonical != defaultCanonical) return
 
     val remaining = keyRepo.keys.first()
+    val sameProviderRemaining =
+        remaining.filter { canonicalProviderId(it.provider) == deletedCanonical }
+    if (sameProviderRemaining.isNotEmpty()) return
+
     val fallback = remaining.firstOrNull()
     settingsRepo.setDefaultProvider(fallback?.provider ?: "")
     settingsRepo.setDefaultModel("")

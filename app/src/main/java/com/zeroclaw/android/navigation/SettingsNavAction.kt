@@ -88,4 +88,7 @@ sealed interface SettingsNavAction {
 
     /** Navigate to the on-device LiteRT LM model catalog screen. */
     data object LiteRTModels : SettingsNavAction
+
+    /** Navigate to the proactive routines screen. */
+    data object Routines : SettingsNavAction
 }

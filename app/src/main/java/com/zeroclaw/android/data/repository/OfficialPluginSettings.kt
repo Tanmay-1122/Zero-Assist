@@ -59,5 +59,17 @@ suspend fun SettingsRepository.setOfficialPluginEnabled(
             setTermuxEnabled(enabled)
             true
         }
+        OfficialPlugins.PROOT_BROWSER -> {
+            setProotBrowserEnabled(enabled)
+            true
+        }
+        OfficialPlugins.ACCOUNT_SANDBOX -> {
+            setAccountSandboxEnabled(enabled)
+            true
+        }
+        OfficialPlugins.LINUX_DESKTOP -> {
+            setLinuxDesktopEnabled(enabled)
+            true
+        }
         else -> false
     }

@@ -152,4 +152,16 @@ class ToolDisplayFormatterTest {
     fun termuxGetCapabilitiesStaticHint() {
         assertEquals("termux: Checking termux capabilities", ToolDisplayFormatter.format("termux_get_capabilities", "Checking termux capabilities"))
     }
+
+    @Test
+    fun routineManagerUsesRoutinePrefix() {
+        assertEquals("routine: create", ToolDisplayFormatter.format("routine_manager", "create"))
+        assertEquals("routine", ToolDisplayFormatter.format("routine_manager", ""))
+    }
+
+    @Test
+    fun askUserUsesAskPrefix() {
+        assertEquals("ask: Pick a browser", ToolDisplayFormatter.format("ask_user", "Pick a browser"))
+        assertEquals("ask", ToolDisplayFormatter.format("ask_user", ""))
+    }
 }

@@ -4,13 +4,9 @@
 
 package com.zeroclaw.android.ui.screen.dashboard
 
-import android.content.ClipData
-import android.content.ClipboardManager
-import android.content.Context
 import android.content.Intent
 import android.net.Uri
 import android.os.Build
-import android.widget.Toast
 
 import androidx.compose.foundation.BorderStroke
 import androidx.compose.foundation.layout.fillMaxSize
@@ -137,10 +133,6 @@ data class DashboardState(
     val isSyncAvailable: Boolean = false,
     val showWelcome: Boolean = false,
     val welcomeText: String = "",
-    val webEnabled: Boolean = false,
-    val webToggling: Boolean = false,
-    val localIpAddress: String? = null,
-    val gatewayPort: Int = 42617,
 )
 
 /**
@@ -186,10 +178,6 @@ fun DashboardScreen(
     val estopInitialized by app.estopRepository.isInitialized.collectAsStateWithLifecycle()
     val estopEngaged by app.estopRepository.engaged.collectAsStateWithLifecycle()
     val syncStatus by app.syncRepository.syncStatus.collectAsStateWithLifecycle()
-    val webEnabled by viewModel.webEnabled.collectAsStateWithLifecycle()
-    val webToggling by viewModel.webToggling.collectAsStateWithLifecycle()
-    val localIpAddress by viewModel.localIpAddress.collectAsStateWithLifecycle()
-    val gatewayPort by viewModel.gatewayPort.collectAsStateWithLifecycle()
     var isSyncAvailable by remember { mutableStateOf(false) }
     val coroutineScope = rememberCoroutineScope()
 
@@ -231,10 +219,6 @@ fun DashboardScreen(
                 isSyncAvailable = isSyncAvailable,
                 showWelcome = showWelcome,
                 welcomeText = welcomeText,
-                webEnabled = webEnabled ?: false,
-                webToggling = webToggling,
-                localIpAddress = localIpAddress,
-                gatewayPort = gatewayPort,
             ),
         edgeMargin = edgeMargin,
         onNavigateToCostDetail = onNavigateToCostDetail,
@@ -251,12 +235,6 @@ fun DashboardScreen(
                 app.syncRepository.markPendingSync()
                 app.syncRepository.uploadToDrive()
             }
-        },
-        onToggleWeb = viewModel::toggleWebServer,
-        onOpenExternal = {
-            val port = gatewayPort
-            val intent = Intent(Intent.ACTION_VIEW, Uri.parse("http://127.0.0.1:$port/"))
-            context.startActivity(intent)
         },
         modifier = modifier,
     )
@@ -295,8 +273,6 @@ internal fun DashboardContent(
     onEngageEstop: () -> Unit = {},
     onResumeEstop: () -> Unit = {},
     onSyncEverything: () -> Unit = {},
-    onToggleWeb: () -> Unit = {},
-    onOpenExternal: () -> Unit = {},
     modifier: Modifier = Modifier,
 ) {
     val context = LocalContext.current
@@ -366,19 +342,6 @@ internal fun DashboardContent(
                 onStart = onStartDaemon,
                 onStop = onStopDaemon,
             )
-        }
-
-        if (state.serviceState == ServiceState.RUNNING) {
-            item(key = "web-dashboard") {
-                WebDashboardCard(
-                    webEnabled = state.webEnabled,
-                    webToggling = state.webToggling,
-                    localIpAddress = state.localIpAddress,
-                    gatewayPort = state.gatewayPort,
-                    onToggle = onToggleWeb,
-                    onOpenExternal = onOpenExternal,
-                )
-            }
         }
 
         item(key = "sync-everything") {
@@ -638,197 +601,6 @@ private fun DaemonStatusCard(
                         }
                     }
                 }
-            }
-        }
-    }
-}
-
-/**
- * Web dashboard toggle card. Shows the web server state and provides
- * a toggle to start/stop it, plus "Open in Browser" and "Open on Local Device"
- * buttons when active.
- */
-@Composable
-private fun WebDashboardCard(
-    webEnabled: Boolean,
-    webToggling: Boolean,
-    localIpAddress: String?,
-    gatewayPort: Int,
-    onToggle: () -> Unit,
-    onOpenExternal: () -> Unit,
-) {
-    val context = LocalContext.current
-    val statusColor = when {
-        webToggling -> MaterialTheme.colorScheme.tertiary
-        webEnabled -> AppSuccess
-        else -> MaterialTheme.colorScheme.onSurfaceVariant
-    }
-    val statusLabel = when {
-        webToggling -> "Toggling\u2026"
-        webEnabled -> "Active"
-        else -> "Inactive"
-    }
-
-    val lanUrl = localIpAddress?.let { "http://$it:$gatewayPort" }
-    var showLocalDialog by remember { mutableStateOf(false) }
-
-    if (showLocalDialog && lanUrl != null) {
-        AlertDialog(
-            onDismissRequest = { showLocalDialog = false },
-            title = { Text("Open on Local Device") },
-            text = {
-                Column {
-                    Text(
-                        text = "Other devices on the same WiFi can open:",
-                        style = MaterialTheme.typography.bodyMedium,
-                    )
-                    Spacer(Modifier.height(8.dp))
-                    Text(
-                        text = lanUrl,
-                        style = MaterialTheme.typography.bodyLarge,
-                        fontWeight = FontWeight.Bold,
-                        color = MaterialTheme.colorScheme.primary,
-                    )
-                    Spacer(Modifier.height(4.dp))
-                    Text(
-                        text = "Make sure both devices are on the same network.",
-                        style = MaterialTheme.typography.bodySmall,
-                        color = MaterialTheme.colorScheme.onSurfaceVariant,
-                    )
-                }
-            },
-            confirmButton = {
-                TextButton(onClick = {
-                    val clipboard = context.getSystemService(Context.CLIPBOARD_SERVICE) as ClipboardManager
-                    clipboard.setPrimaryClip(ClipData.newPlainText("dashboard-url", lanUrl))
-                    Toast.makeText(context, "Copied to clipboard", Toast.LENGTH_SHORT).show()
-                    showLocalDialog = false
-                }) {
-                    Text("Copy")
-                }
-            },
-            dismissButton = {
-                Row {
-                    TextButton(onClick = {
-                        val shareIntent = Intent(Intent.ACTION_SEND).apply {
-                            type = "text/plain"
-                            putExtra(Intent.EXTRA_TEXT, lanUrl)
-                        }
-                        context.startActivity(Intent.createChooser(shareIntent, "Share link"))
-                        showLocalDialog = false
-                    }) {
-                        Text("Share")
-                    }
-                    TextButton(onClick = { showLocalDialog = false }) {
-                        Text("Close")
-                    }
-                }
-            },
-        )
-    }
-
-    DashboardCard {
-        Column(Modifier.fillMaxWidth()) {
-            Column(
-                modifier = Modifier
-                    .fillMaxWidth()
-                    .padding(horizontal = 16.dp, vertical = 16.dp),
-            ) {
-                Row(
-                    modifier = Modifier.fillMaxWidth(),
-                    horizontalArrangement = Arrangement.SpaceBetween,
-                    verticalAlignment = Alignment.CenterVertically,
-                ) {
-                    Column {
-                        CardEyebrow("Web Dashboard")
-                        Spacer(Modifier.height(6.dp))
-                        Row(verticalAlignment = Alignment.CenterVertically) {
-                            StatusDot(
-                                color = statusColor,
-                                size = 10.dp,
-                            )
-                            Spacer(Modifier.width(10.dp))
-                            Text(
-                                text = statusLabel,
-                                style = MaterialTheme.typography.titleLarge,
-                                fontWeight = FontWeight.Bold,
-                                color = MaterialTheme.colorScheme.onSurface,
-                            )
-                        }
-                    }
-
-                    if (webEnabled && !webToggling) {
-                        Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
-                            OutlinedButton(
-                                onClick = onOpenExternal,
-                                shape = RoundedCornerShape(8.dp),
-                                border = BorderStroke(
-                                    width = 1.dp,
-                                    color = MaterialTheme.colorScheme.primary.copy(alpha = 0.6f),
-                                ),
-                                modifier = Modifier
-                                    .defaultMinSize(minHeight = 32.dp)
-                                    .semantics { contentDescription = "Open web dashboard in browser" },
-                            ) {
-                                Text(
-                                    text = "Browser",
-                                    style = MaterialTheme.typography.labelMedium,
-                                    fontWeight = FontWeight.SemiBold,
-                                )
-                            }
-                            OutlinedButton(
-                                onClick = { showLocalDialog = true },
-                                enabled = localIpAddress != null,
-                                shape = RoundedCornerShape(8.dp),
-                                border = BorderStroke(
-                                    width = 1.dp,
-                                    color = MaterialTheme.colorScheme.primary.copy(alpha = 0.6f),
-                                ),
-                                modifier = Modifier
-                                    .defaultMinSize(minHeight = 32.dp)
-                                    .semantics { contentDescription = "Show local device link" },
-                            ) {
-                                Text(
-                                    text = "Local Link",
-                                    style = MaterialTheme.typography.labelMedium,
-                                    fontWeight = FontWeight.SemiBold,
-                                )
-                            }
-                        }
-                    } else {
-                        OutlinedButton(
-                            onClick = onToggle,
-                            enabled = !webToggling,
-                            shape = RoundedCornerShape(8.dp),
-                            border = BorderStroke(
-                                width = 1.dp,
-                                color = MaterialTheme.colorScheme.primary.copy(
-                                    alpha = if (webToggling) 0.35f else 0.6f,
-                                ),
-                            ),
-                            modifier = Modifier
-                                .defaultMinSize(minHeight = 32.dp)
-                                .semantics { contentDescription = if (webEnabled) "Stop web dashboard" else "Start web dashboard" },
-                        ) {
-                            if (webToggling) {
-                                LoadingIndicator()
-                                Spacer(Modifier.width(6.dp))
-                            }
-                            Text(
-                                text = if (webToggling) "Toggling" else if (webEnabled) "Stop" else "Start",
-                                style = MaterialTheme.typography.labelMedium,
-                                fontWeight = FontWeight.SemiBold,
-                            )
-                        }
-                    }
-                }
-
-                Spacer(Modifier.height(10.dp))
-                Text(
-                    text = "LAN accessible on port $gatewayPort",
-                    style = MaterialTheme.typography.bodySmall,
-                    color = MaterialTheme.colorScheme.onSurfaceVariant,
-                )
             }
         }
     }

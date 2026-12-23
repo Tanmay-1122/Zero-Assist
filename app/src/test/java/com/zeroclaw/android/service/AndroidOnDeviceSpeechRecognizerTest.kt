@@ -96,6 +96,38 @@ class AndroidOnDeviceSpeechRecognizerTest {
     }
 
     @Test
+    fun `falls back to online once when offline language support is missing`() {
+        assertTrue(
+            shouldFallbackToOnlineAfterLanguageError(
+                preferOffline = true,
+                networkRecognitionEnabled = true,
+                fallbackAlreadyUsed = false,
+            ),
+        )
+        assertFalse(
+            shouldFallbackToOnlineAfterLanguageError(
+                preferOffline = false,
+                networkRecognitionEnabled = true,
+                fallbackAlreadyUsed = false,
+            ),
+        )
+        assertFalse(
+            shouldFallbackToOnlineAfterLanguageError(
+                preferOffline = true,
+                networkRecognitionEnabled = false,
+                fallbackAlreadyUsed = false,
+            ),
+        )
+        assertFalse(
+            shouldFallbackToOnlineAfterLanguageError(
+                preferOffline = true,
+                networkRecognitionEnabled = true,
+                fallbackAlreadyUsed = true,
+            ),
+        )
+    }
+
+    @Test
     fun `retries network recognizer offline once after network error`() {
         assertTrue(
             shouldRetryOfflineAfterNetworkError(
@@ -121,6 +153,14 @@ class AndroidOnDeviceSpeechRecognizerTest {
                 retryAlreadyUsed = true,
             ),
         )
+    }
+
+    @Test
+    fun `normalizes microphone rms into waveform level`() {
+        assertEquals(0f, normalizeSpeechRms(Float.NaN))
+        assertEquals(0f, normalizeSpeechRms(-5f))
+        assertEquals(0.5f, normalizeSpeechRms(4f), 0.0001f)
+        assertEquals(1f, normalizeSpeechRms(25f))
     }
 
     @Test

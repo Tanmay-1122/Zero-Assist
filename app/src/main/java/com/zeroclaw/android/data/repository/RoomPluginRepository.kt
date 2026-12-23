@@ -128,6 +128,8 @@ class RoomPluginRepository(
             OfficialPlugins.GOOGLE_WORKSPACE to settings.googleWorkspaceEnabled,
             OfficialPlugins.TERMUX          to settings.termuxEnabled,
             OfficialPlugins.PROOT_BROWSER   to settings.prootBrowserEnabled,
+            OfficialPlugins.ACCOUNT_SANDBOX to settings.accountSandboxEnabled,
+            OfficialPlugins.LINUX_DESKTOP   to settings.linuxDesktopEnabled,
         )
         for ((id, enabled) in states) {
             dao.setEnabled(id, enabled)

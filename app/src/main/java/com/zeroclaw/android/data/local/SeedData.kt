@@ -160,6 +160,28 @@ object SeedData {
                     )
                 ),
             ),
+            PluginEntity(
+                id = OfficialPlugins.ACCOUNT_SANDBOX,
+                name = "Account Sandbox",
+                description = "Optional GUI/browser sandbox for logged-in web apps. Exposes only scoped browser and desktop tools; no shell access to the authenticated profile.",
+                version = "1.0.0",
+                author = "Zero-Assist",
+                category = PluginCategory.TOOL.name,
+                isInstalled = false,
+                isEnabled = false,
+                configJson = "{}",
+            ),
+            PluginEntity(
+                id = OfficialPlugins.LINUX_DESKTOP,
+                name = "Linux Desktop",
+                description = "Optional XFCE desktop inside the Linux sandbox on a private virtual display. Use it to run and control desktop GUI apps with mouse and keyboard.",
+                version = "1.0.0",
+                author = "Zero-Assist",
+                category = PluginCategory.TOOL.name,
+                isInstalled = false,
+                isEnabled = false,
+                configJson = "{}",
+            ),
         )
 
     private fun communityPluginEntities(): List<PluginEntity> =

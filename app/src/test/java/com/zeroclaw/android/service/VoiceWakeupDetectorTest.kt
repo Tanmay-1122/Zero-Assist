@@ -22,7 +22,7 @@ class VoiceWakeupDetectorTest {
             val detector = MissingVoiceWakeupDetector()
 
             val status = detector.status.first()
-            val startResult = detector.startForegroundWakeup()
+            val startResult = runCatching { detector.listen() }
 
             assertFalse(status.available)
             assertFalse(status.foregroundServiceReady)
@@ -31,9 +31,6 @@ class VoiceWakeupDetectorTest {
                 "Background wake word is unavailable until a local detector is bundled.",
                 status.message,
             )
-            assertEquals(
-                VoiceWakeupStartResult.Unavailable(status.message),
-                startResult,
-            )
+            assertEquals(status.message, startResult.exceptionOrNull()?.message)
         }
 }

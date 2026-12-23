@@ -109,6 +109,76 @@ class TerminalViewModelTest {
         }
 
         @Test
+        @DisplayName("maps JSON surrounded by whitespace to Structured block")
+        fun `maps JSON surrounded by whitespace to Structured block`() {
+            val entry =
+                TerminalEntry(
+                    id = 41,
+                    content = "  \n {\"ok\": true}\n  ",
+                    entryType = "response",
+                    timestamp = 4100L,
+                )
+            val block = TerminalViewModel.toBlock(entry)
+            assertTrue(block is TerminalBlock.Structured)
+        }
+
+        @Test
+        @DisplayName("maps markdown starting with a brace to Response block")
+        fun `maps markdown starting with a brace to Response block`() {
+            val entry =
+                TerminalEntry(
+                    id = 42,
+                    content = "{note} this is markdown prose, not JSON",
+                    entryType = "response",
+                    timestamp = 4200L,
+                )
+            val block = TerminalViewModel.toBlock(entry)
+            assertTrue(block is TerminalBlock.Response)
+        }
+
+        @Test
+        @DisplayName("maps markdown starting with a bracket to Response block")
+        fun `maps markdown starting with a bracket to Response block`() {
+            val entry =
+                TerminalEntry(
+                    id = 43,
+                    content = "[1] See the reference below\n\n- item",
+                    entryType = "response",
+                    timestamp = 4300L,
+                )
+            val block = TerminalViewModel.toBlock(entry)
+            assertTrue(block is TerminalBlock.Response)
+        }
+
+        @Test
+        @DisplayName("maps JSON with trailing garbage to Response block")
+        fun `maps JSON with trailing garbage to Response block`() {
+            val entry =
+                TerminalEntry(
+                    id = 44,
+                    content = """{"ok": true} trailing text""",
+                    entryType = "response",
+                    timestamp = 4400L,
+                )
+            val block = TerminalViewModel.toBlock(entry)
+            assertTrue(block is TerminalBlock.Response)
+        }
+
+        @Test
+        @DisplayName("maps fenced JSON markdown to Response block")
+        fun `maps fenced JSON markdown to Response block`() {
+            val entry =
+                TerminalEntry(
+                    id = 45,
+                    content = "```json\n{\"ok\": true}\n```",
+                    entryType = "response",
+                    timestamp = 4500L,
+                )
+            val block = TerminalViewModel.toBlock(entry)
+            assertTrue(block is TerminalBlock.Response)
+        }
+
+        @Test
         @DisplayName("maps error entry to Error block")
         fun `maps error entry to Error block`() {
             val entry =
@@ -168,6 +238,26 @@ class TerminalViewModelTest {
             val inputBlock = block as TerminalBlock.Input
             assertEquals(1, inputBlock.imageNames.size)
             assertEquals("photo.jpg", inputBlock.imageNames.first())
+            assertEquals(listOf("content://media/external/images/photo.jpg"), inputBlock.imageUris)
+        }
+
+        @Test
+        @DisplayName("maps input entry with persisted file URIs to Input block with image URIs")
+        fun `maps input entry with persisted file URIs to Input block with image URIs`() {
+            val uri = "file:///data/user/0/com.zeroclaw.android/files/chat_images/capture.jpg"
+            val entry =
+                TerminalEntry(
+                    id = 9,
+                    content = "",
+                    entryType = "input",
+                    timestamp = 9000L,
+                    imageUris = listOf(uri),
+                )
+            val block = TerminalViewModel.toBlock(entry)
+            assertTrue(block is TerminalBlock.Input)
+            val inputBlock = block as TerminalBlock.Input
+            assertEquals(listOf("capture.jpg"), inputBlock.imageNames)
+            assertEquals(listOf(uri), inputBlock.imageUris)
         }
     }
 

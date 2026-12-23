@@ -25,7 +25,7 @@ object OfficialPlugins {
     /** Web browser automation tool. Maps to `[browser]`. */
     const val BROWSER = "official-browser"
 
-    /** Composio third-party tool integration. Maps to `[composio]`. */
+    /** Composio Connect on Android or manual credentials via `[composio]`. */
     const val COMPOSIO = "official-composio"
 
     /** Shared folder access via Android Storage Access Framework. Maps to `[shared_folder]`. */
@@ -46,6 +46,12 @@ object OfficialPlugins {
     /** PRoot Browser — Browser automation in PRoot Linux environment. Maps to `[browser.proot]`. */
     const val PROOT_BROWSER = "official-proot-browser"
 
+    /** Account Sandbox: logged-in browser/desktop automation in a scoped PRoot profile. */
+    const val ACCOUNT_SANDBOX = "official-account-sandbox"
+
+    /** Linux Desktop: XFCE GUI desktop inside the Linux sandbox on a private display. */
+    const val LINUX_DESKTOP = "official-linux-desktop"
+
     /** Set of all official plugin IDs. */
     val ALL: Set<String> =
         setOf(
@@ -60,6 +66,8 @@ object OfficialPlugins {
             GOOGLE_WORKSPACE,
             TERMUX,
             PROOT_BROWSER,
+            ACCOUNT_SANDBOX,
+            LINUX_DESKTOP,
         )
 
     /** Returns true if the given [pluginId] is an official built-in plugin. */

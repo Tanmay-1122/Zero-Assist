@@ -727,12 +727,29 @@ pub(crate) fn send_message_inner(message: String) -> Result<String, FfiError> {
 /// enters the shared Tokio runtime from a non-worker thread, which is the
 /// documented-safe pattern.
 pub(crate) fn send_planner_completion_inner(prompt: String) -> Result<String, FfiError> {
+    const DEFAULT_SYSTEM_PROMPT: &str = "You are a JSON-only device-control planner. Output valid JSON. No markdown, no explanation.";
+    send_planner_completion_with_system_inner(DEFAULT_SYSTEM_PROMPT.to_string(), prompt, None)
+}
+
+pub(crate) fn send_planner_completion_with_system_inner(
+    system_prompt: String,
+    prompt: String,
+    timeout_ms: Option<u64>,
+) -> Result<String, FfiError> {
     const MAX_PROMPT_BYTES: usize = 1_048_576;
     if prompt.len() > MAX_PROMPT_BYTES {
         return Err(FfiError::ConfigError {
             detail: format!(
                 "planner prompt too large ({} bytes, max {MAX_PROMPT_BYTES})",
                 prompt.len()
+            ),
+        });
+    }
+    if system_prompt.len() > MAX_PROMPT_BYTES {
+        return Err(FfiError::ConfigError {
+            detail: format!(
+                "planner system prompt too large ({} bytes, max {MAX_PROMPT_BYTES})",
+                system_prompt.len()
             ),
         });
     }
@@ -767,33 +784,48 @@ pub(crate) fn send_planner_completion_inner(prompt: String) -> Result<String, Ff
         detail: format!("failed to create provider for planner: {e}"),
     })?;
 
-    let system_prompt =
-        "You are a JSON-only device-control planner. Output valid JSON. No markdown, no explanation.";
-
     tracing::info!(
         target: "zeroclaw::device_control",
         provider = %provider_name,
         model = %model_name,
+        system_prompt_len = system_prompt.len(),
         prompt_len = prompt.len(),
+        timeout_ms = timeout_ms.unwrap_or(0),
         "planner_completion: calling chat_with_system"
     );
 
     let started_at = std::time::Instant::now();
 
     let result = handle.block_on(async {
-        provider
-            .chat_with_system(Some(system_prompt), &prompt, &model_name, Some(temperature))
-            .await
-            .map_err(|e| {
-                let detail = format!("planner completion failed: {e}");
-                let normalized = detail.to_lowercase();
-                if normalized.contains("all providers/models failed")
-                    || normalized.contains("all providers exhausted")
-                {
-                    PROVIDER_EXHAUSTION.set_master_ai_exhausted();
+        let chat = provider.chat_with_system(
+            Some(&system_prompt),
+            &prompt,
+            &model_name,
+            Some(temperature),
+        );
+        let outcome = match timeout_ms {
+            Some(ms) if ms > 0 => {
+                match tokio::time::timeout(std::time::Duration::from_millis(ms), chat).await {
+                    Ok(outcome) => outcome,
+                    Err(_) => {
+                        return Err(FfiError::SpawnError {
+                            detail: format!("planner completion timed out after {ms}ms"),
+                        });
+                    }
                 }
-                FfiError::SpawnError { detail }
-            })
+            }
+            _ => chat.await,
+        };
+        outcome.map_err(|e| {
+            let detail = format!("planner completion failed: {e}");
+            let normalized = detail.to_lowercase();
+            if normalized.contains("all providers/models failed")
+                || normalized.contains("all providers exhausted")
+            {
+                PROVIDER_EXHAUSTION.set_master_ai_exhausted();
+            }
+            FfiError::SpawnError { detail }
+        })
     });
 
     let elapsed_ms = started_at.elapsed().as_millis();

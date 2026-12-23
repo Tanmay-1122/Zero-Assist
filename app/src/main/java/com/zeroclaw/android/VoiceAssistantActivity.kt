@@ -13,19 +13,15 @@ import androidx.activity.ComponentActivity
 import androidx.activity.compose.setContent
 import androidx.activity.enableEdgeToEdge
 import com.zeroclaw.android.service.VoiceAssistantCommandLauncher
+import com.zeroclaw.android.service.VoiceAssistantIntentRouter
 import com.zeroclaw.android.ui.screen.voice.VoiceAssistantStandaloneHost
 
-/**
- * Lightweight Android Assist entrypoint.
- *
- * This keeps Home/Assist activation on a popup-only surface instead of opening
- * the full app shell.
- */
+/** Translucent host for user-invoked Android Assist and the wake notification. */
 class VoiceAssistantActivity : ComponentActivity() {
     override fun onCreate(savedInstanceState: Bundle?) {
         super.onCreate(savedInstanceState)
         enableEdgeToEdge()
-        configureAssistantWindow()
+        window.addFlags(WindowManager.LayoutParams.FLAG_SECURE)
 
         setContent {
             val app = application as ZeroClawApplication
@@ -35,7 +31,8 @@ class VoiceAssistantActivity : ComponentActivity() {
                 onOpenVoiceSettings = {
                     startActivity(
                         Intent(this@VoiceAssistantActivity, MainActivity::class.java)
-                            .addFlags(Intent.FLAG_ACTIVITY_SINGLE_TOP),
+                            .setAction(VoiceAssistantIntentRouter.ACTION_OPEN_VOICE_SETTINGS)
+                            .addFlags(Intent.FLAG_ACTIVITY_NEW_TASK or Intent.FLAG_ACTIVITY_SINGLE_TOP),
                     )
                     finish()
                 },
@@ -47,22 +44,5 @@ class VoiceAssistantActivity : ComponentActivity() {
                 },
             )
         }
-    }
-
-    override fun onNewIntent(intent: Intent) {
-        super.onNewIntent(intent)
-        setIntent(intent)
-        (application as ZeroClawApplication).voiceAssistantLaunchRequests.requestOpen()
-    }
-
-    private fun configureAssistantWindow() {
-        if (!BuildConfig.DEBUG) {
-            window.setFlags(
-                WindowManager.LayoutParams.FLAG_SECURE,
-                WindowManager.LayoutParams.FLAG_SECURE,
-            )
-        }
-        window.setDimAmount(0.32f)
-        window.addFlags(WindowManager.LayoutParams.FLAG_DIM_BEHIND)
     }
 }

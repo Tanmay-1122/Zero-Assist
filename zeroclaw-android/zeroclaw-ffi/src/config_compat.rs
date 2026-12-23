@@ -11,12 +11,7 @@
 //! `channels`, so this module centralizes the migration and active-provider
 //! lookups used by the rest of the binding.
 
-use std::collections::HashMap;
-
-use zeroclaw::config::{McpServerConfig, McpTransport, ModelProviderConfig};
-
-const COMPOSIO_SESSIONS_ENDPOINT: &str = "https://connect.composio.dev/mcp";
-const COMPOSIO_CONSUMER_KEY_HEADER: &str = "x-consumer-api-key";
+use zeroclaw::config::{McpServerConfig, ModelProviderConfig};
 
 /// Parses config TOML using upstream's v1-to-current migration path.
 pub(crate) fn parse_config_toml(raw: &str) -> Result<zeroclaw::Config, String> {
@@ -148,45 +143,8 @@ pub(crate) fn is_composio_cli_user_key(key: &str) -> bool {
     key.trim().starts_with("uak_")
 }
 
-/// Builds the synthetic Composio Sessions MCP server from config, if enabled.
-pub(crate) fn composio_mcp_server_from_config(
-    config: &zeroclaw::Config,
-) -> Option<McpServerConfig> {
-    if !config.composio.enabled {
-        return None;
-    }
-
-    let key = config
-        .composio
-        .api_key
-        .as_deref()
-        .map(str::trim)
-        .filter(|value| !value.is_empty())?;
-
-    if !is_composio_sessions_key(key) {
-        return None;
-    }
-
-    let mut headers = HashMap::new();
-    headers.insert(COMPOSIO_CONSUMER_KEY_HEADER.to_string(), key.to_string());
-
-    Some(McpServerConfig {
-        name: "composio".to_string(),
-        transport: McpTransport::Http,
-        url: Some(COMPOSIO_SESSIONS_ENDPOINT.to_string()),
-        command: String::new(),
-        args: Vec::new(),
-        env: HashMap::new(),
-        headers,
-        tool_timeout_secs: Some(120),
-        enabled: true,
-        description: None,
-        transport_options: None,
-    })
-}
-
-/// Returns configured MCP servers.
-/// Composio is a standalone tool (ComposioTool), not an MCP server.
+/// User-configured servers only. Android provides Composio Connect separately
+/// through `composio_dispatch` for both OAuth and consumer keys.
 pub(crate) fn effective_mcp_servers_from_config(config: &zeroclaw::Config) -> Vec<McpServerConfig> {
     if config.mcp.enabled {
         config.mcp.active_servers()

@@ -246,6 +246,7 @@ fun TerminalEntryEntity.toModel(): TerminalEntry =
         entryType = entryType,
         timestamp = timestamp,
         imageUris = deserializeImageUris(imageUris),
+        conversationId = conversationId,
     )
 
 /**
@@ -261,6 +262,7 @@ fun TerminalEntry.toEntity(): TerminalEntryEntity =
         entryType = entryType,
         timestamp = timestamp,
         imageUris = if (imageUris.isEmpty()) "[]" else mapperJson.encodeToString(imageUris),
+        conversationId = conversationId,
     )
 
 /**

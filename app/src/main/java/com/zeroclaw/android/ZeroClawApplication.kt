@@ -13,7 +13,6 @@ import android.content.Context
 import android.os.SystemClock
 import android.system.ErrnoException
 import android.system.Os
-import com.zeroclaw.android.service.ExternalZeroClawConfig
 import android.util.Log
 import androidx.datastore.core.DataStore
 import androidx.datastore.preferences.core.Preferences
@@ -60,6 +59,8 @@ import com.zeroclaw.android.data.repository.RoomChannelConfigRepository
 import com.zeroclaw.android.data.repository.RoomLogRepository
 import com.zeroclaw.android.data.repository.RoomPluginRepository
 import com.zeroclaw.android.data.repository.RoomTerminalEntryRepository
+import com.zeroclaw.android.data.repository.RoutineProposalRepository
+import com.zeroclaw.android.data.repository.RoutineRepository
 import com.zeroclaw.android.data.repository.SettingsRepository
 import com.zeroclaw.android.data.repository.StarredConversationRepository
 import com.zeroclaw.android.data.repository.TerminalEntryRepository
@@ -67,6 +68,7 @@ import com.zeroclaw.android.data.repository.WelcomeRepository
 import com.zeroclaw.android.data.repository.WorkspaceRepository
 import com.zeroclaw.android.data.repository.DataStoreWorkspaceRepository
 import com.zeroclaw.android.model.ApiKey
+import com.zeroclaw.android.model.OfficialPlugins
 import com.zeroclaw.android.model.RefreshCommand
 import com.zeroclaw.android.data.repository.AdvancedMemoryRepository
 import com.zeroclaw.android.repository.RoomAdvancedMemoryRepository
@@ -87,6 +89,7 @@ import com.zeroclaw.android.service.AndroidOnnxPiperVoiceRuntime
 import com.zeroclaw.android.service.AndroidOnDeviceSpeechRecognizer
 import com.zeroclaw.android.service.AndroidLocalVoiceStorage
 import com.zeroclaw.android.service.ChannelVoiceTaskHandoff
+import com.zeroclaw.android.service.ChatConversationCoordinator
 import com.zeroclaw.android.service.CompositeAppOwnedToolCatalog
 import com.zeroclaw.android.service.CompositeLocalSpeechOutputDriver
 import com.zeroclaw.android.service.CostBridge
@@ -98,7 +101,7 @@ import com.zeroclaw.android.service.ImportanceScoringEngine
 import com.zeroclaw.android.service.LocalSpeechOutputAdapter
 import com.zeroclaw.android.service.LocalSpeechRecognizer
 import com.zeroclaw.android.service.LocalSpeechSynthesizer
-import com.zeroclaw.android.service.LocalSpeechWakeupDetector
+import com.zeroclaw.android.service.wake.PersonalWakeDetector
 import com.zeroclaw.android.service.LocalVoiceStorage
 import com.zeroclaw.android.service.LocalVoiceCatalogRepository
 import com.zeroclaw.android.service.LocalVoiceDownloadManager
@@ -113,6 +116,8 @@ import com.zeroclaw.android.service.SettingsVoiceWakeupPreferences
 import com.zeroclaw.android.service.AgentStatusRepository
 import com.zeroclaw.android.service.ConversationSessionLifecycleObserver
 import com.zeroclaw.android.service.ConversationSessionManager
+import com.zeroclaw.android.service.composio.ComposioConnect
+import com.zeroclaw.android.service.composio.EncryptedComposioStore
 import com.zeroclaw.android.service.OnDeviceImageDescriberBridge
 import com.zeroclaw.android.service.OnDeviceInferenceBridge
 import com.zeroclaw.android.service.LiteRTInferenceEngine
@@ -130,7 +135,6 @@ import com.zeroclaw.android.service.VoiceAssistantLaunchRequests
 import com.zeroclaw.android.service.VoiceContactLookup
 import com.zeroclaw.android.service.VoiceTaskHandoff
 import com.zeroclaw.android.service.VoiceTaskRequest
-import com.zeroclaw.android.service.VoiceWakeupDetector
 import com.zeroclaw.android.service.VoiceWakeupServiceController
 import com.zeroclaw.android.service.VoiceWakeupStartupCoordinator
 import com.zeroclaw.android.service.VoiceOutputRoutingPolicy
@@ -156,9 +160,29 @@ import com.zeroclaw.android.service.termux.TermuxRuntimeContract
 import com.zeroclaw.android.service.termux.TermuxRuntimeStatusProvider
 import com.zeroclaw.android.service.termux.TermuxToolCatalog
 import com.zeroclaw.android.service.sandbox.LinuxSandboxManager
+import com.zeroclaw.android.service.sandbox.AccountSandboxManager
+import com.zeroclaw.android.service.sandbox.AccountSandboxToolCatalog
+import com.zeroclaw.android.service.sandbox.LinuxDesktopManager
+import com.zeroclaw.android.service.sandbox.LinuxDesktopToolCatalog
 import com.zeroclaw.android.service.sandbox.ProotToolCatalog
 import com.zeroclaw.android.service.devicecontrol.DeviceControlCallbackHandler
 import com.zeroclaw.android.service.sandbox.SandboxBridgeServer
+import com.zeroclaw.android.service.routine.AgentConversationPromptInvoker
+import com.zeroclaw.android.service.routine.AndroidRoutineDeviceState
+import com.zeroclaw.android.service.routine.RoutineActionExecutor
+import com.zeroclaw.android.service.routine.RoutineAgentExecutor
+import com.zeroclaw.android.service.routine.RoutineAppOpenEnqueuer
+import com.zeroclaw.android.service.routine.RoutineDispatcher
+import com.zeroclaw.android.service.routine.RoutineNotificationManager
+import com.zeroclaw.android.service.routine.RoutineOpenRequests
+import com.zeroclaw.android.service.routine.RoutineProposalManager
+import com.zeroclaw.android.service.routine.RoutineRunner
+import com.zeroclaw.android.service.routine.RoutineTimeScheduler
+import com.zeroclaw.android.service.routine.RoutineTriggerCoordinator
+import com.zeroclaw.android.service.routine.RoutineWorkScheduler
+import com.zeroclaw.android.service.routine.WorkManagerRoutineWorkScheduler
+import com.zeroclaw.android.routine.RoutineTriggerSource
+import com.zeroclaw.android.service.AgentConversationEngineFactory
 import fi.iki.elonen.NanoHTTPD
 import com.zeroclaw.android.startup.AppStartupTrace
 import com.zeroclaw.android.startup.AppStartupTasks
@@ -180,9 +204,9 @@ import kotlinx.coroutines.flow.MutableSharedFlow
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.StateFlow
 import kotlinx.coroutines.flow.asStateFlow
+import kotlinx.coroutines.flow.distinctUntilChangedBy
 import kotlinx.coroutines.flow.first
 import kotlinx.coroutines.launch
-import kotlinx.coroutines.runBlocking
 import kotlinx.coroutines.withContext
 import kotlinx.coroutines.withTimeoutOrNull
 import okhttp3.OkHttpClient
@@ -251,6 +275,11 @@ class ZeroClawApplication :
     lateinit var conversationSessionManager: ConversationSessionManager
         private set
 
+    /** Tracks the visible chat and queues completion popups for background chats. */
+    val chatConversationCoordinator: ChatConversationCoordinator by lazy {
+        ChatConversationCoordinator()
+    }
+
     /** Dashboard welcome repository backed by Jetpack DataStore. */
     lateinit var welcomeRepository: WelcomeRepository
         private set
@@ -301,6 +330,14 @@ class ZeroClawApplication :
 
     /** Greeting history repository for dynamic welcome messages (non-repeating, AI-generated). */
     lateinit var greetingHistoryRepository: GreetingHistoryRepository
+        private set
+
+    /** Proactive routines and run history repository backed by Room. */
+    lateinit var routineRepository: RoutineRepository
+        private set
+
+    /** Persisted chat routine proposals awaiting user confirmation. */
+    lateinit var routineProposalRepository: RoutineProposalRepository
         private set
 
     /** Bridge for structured health detail FFI calls. */
@@ -355,6 +392,16 @@ class ZeroClawApplication :
         LinuxSandboxManager(context = this)
     }
 
+    /** Optional logged-in account sandbox (browser + desktop tools only). */
+    val accountSandboxManager: AccountSandboxManager by lazy {
+        AccountSandboxManager(context = this, linuxSandboxManager = linuxSandboxManager)
+    }
+
+    /** Optional XFCE Linux desktop inside the Linux sandbox. */
+    val linuxDesktopManager: LinuxDesktopManager by lazy {
+        LinuxDesktopManager(context = this, linuxSandboxManager = linuxSandboxManager)
+    }
+
     /**
      * Lightweight HTTP server that lets the Rust daemon invoke sandbox_execute
      * and sandbox_manage_process via authenticated localhost callbacks.
@@ -362,18 +409,19 @@ class ZeroClawApplication :
      * The timeout is configured from app settings (default 3 hours).
      */
     val sandboxBridgeServer: SandboxBridgeServer by lazy {
-        // Read timeout from settings synchronously during initialization
-        // If settings aren't ready yet, use the default
-        val timeoutSecs = runBlocking {
-            kotlin.runCatching { 
-                settingsRepository.settings.first().linuxSandboxTimeoutSecs.toLong()
-            }.getOrDefault(SandboxBridgeServer.DEFAULT_MAX_TIMEOUT_SECS)
-        }
-        
+        // Prefer the last settings snapshot when available; never block on
+        // DataStore from a lazy initializer. The settings collector refreshes
+        // the stored timeout before the server starts.
+        val timeoutSecs =
+            sandboxBridgeTimeoutSecs.takeIf { it > 0L }
+                ?: SandboxBridgeServer.DEFAULT_MAX_TIMEOUT_SECS
+
         SandboxBridgeServer(
             sandboxManager = linuxSandboxManager,
             authToken = internalSandboxBridgeToken,
             maxTimeoutSecs = timeoutSecs,
+            accountSandboxManager = accountSandboxManager,
+            linuxDesktopManager = linuxDesktopManager,
         )
     }
 
@@ -423,9 +471,91 @@ class ZeroClawApplication :
     /** Bridge for direct-to-provider multimodal vision API calls. */
     val visionBridge: VisionBridge by lazy { VisionBridge() }
 
-    /** One-shot requests to open the assistant popup from Android assistant entrypoints. */
+    /** One-shot requests to open the assistant or its settings in the main activity. */
     val voiceAssistantLaunchRequests: VoiceAssistantLaunchRequests by lazy {
         VoiceAssistantLaunchRequests()
+    }
+
+    /** One-shot requests to open the routines screen from notifications. */
+    val routineOpenRequests: RoutineOpenRequests by lazy { RoutineOpenRequests() }
+
+    /** Scheduler for routine execution and time-trigger WorkManager jobs. */
+    val routineWorkScheduler: RoutineWorkScheduler by lazy {
+        WorkManagerRoutineWorkScheduler(this)
+    }
+
+    /** Manages routine result notifications and the routines channel. */
+    val routineNotificationManager: RoutineNotificationManager by lazy {
+        RoutineNotificationManager(this)
+    }
+
+    /** Executes routine agent-prompt actions in an isolated engine instance. */
+    val routineActionExecutor: RoutineActionExecutor by lazy {
+        RoutineAgentExecutor(
+            agentRepository = agentRepository,
+            apiKeyRepository = apiKeyRepository,
+            promptInvoker =
+                AgentConversationPromptInvoker(
+                    engineProvider = { AgentConversationEngineFactory.create(this) },
+                ),
+        )
+    }
+
+    /** Arms and disarms time-trigger work for routines. */
+    val routineTimeScheduler: RoutineTimeScheduler by lazy {
+        RoutineTimeScheduler(
+            repository = routineRepository,
+            settingsRepository = settingsRepository,
+            workScheduler = routineWorkScheduler,
+        )
+    }
+
+    /** Executes a routine run with constraint checks, persistence, and notification. */
+    val routineRunner: RoutineRunner by lazy {
+        RoutineRunner(
+            repository = routineRepository,
+            settingsRepository = settingsRepository,
+            actionExecutor = routineActionExecutor,
+            notifier = routineNotificationManager,
+            deviceStateProvider = { AndroidRoutineDeviceState.read(this) },
+            timeScheduler = routineTimeScheduler,
+        )
+    }
+
+    /** Dispatcher that validates, records, and enqueues routine runs. */
+    val routineDispatcher: RoutineDispatcher by lazy {
+        RoutineDispatcher(
+            repository = routineRepository,
+            settingsRepository = settingsRepository,
+            workScheduler = routineWorkScheduler,
+        )
+    }
+
+    /** Reconciles time-trigger work and caches app-open triggers. */
+    val routineTriggerCoordinator: RoutineTriggerCoordinator by lazy {
+        RoutineTriggerCoordinator(
+            repository = routineRepository,
+            settingsRepository = settingsRepository,
+            timeScheduler = routineTimeScheduler,
+            appOpenEnqueuer =
+                RoutineAppOpenEnqueuer { routineId, payload ->
+                    routineDispatcher.enqueue(
+                        routineId = routineId,
+                        source = RoutineTriggerSource.APP_OPEN,
+                        payload = payload,
+                    )
+                },
+        )
+    }
+
+    /** Confirms, edits, or dismisses chat-originated routine proposals. */
+    val routineProposalManager: RoutineProposalManager by lazy {
+        RoutineProposalManager(
+            proposalRepository = routineProposalRepository,
+            routineRepository = routineRepository,
+            settingsRepository = settingsRepository,
+            workScheduler = routineWorkScheduler,
+        )
     }
 
     /** Bridge for on-device Gemini Nano prompt inference. */
@@ -500,7 +630,7 @@ class ZeroClawApplication :
         ChannelVoiceTaskHandoff(voiceTaskRequests)
     }
 
-    /** Direct ZeroClaw session path for popup voice turns that need a spoken answer. */
+    /** Direct ZeroClaw session path for assistant turns that need a spoken answer. */
     val voiceAssistantConversation: VoiceAssistantConversation by lazy {
         ZeroClawVoiceAssistantConversation()
     }
@@ -510,25 +640,16 @@ class ZeroClawApplication :
         AndroidVoiceContactLookup(this)
     }
 
-    /** Speech recognizer for popup mic dictation, tuned for best one-shot accuracy. */
+    /** Speech recognizer for manual mic dictation, tuned for best one-shot accuracy. */
     val localSpeechRecognizer: LocalSpeechRecognizer by lazy {
-        AndroidOnDeviceSpeechRecognizer(
-            context = this,
-            allowNetworkRecognition = true,
+        voiceWakeupDetector.coordinate(
+            AndroidOnDeviceSpeechRecognizer(context = this, allowNetworkRecognition = true),
         )
     }
 
-    /** Strict local/offline recognizer for foreground wake-phrase detection. */
-    private val wakeupSpeechRecognizer: LocalSpeechRecognizer by lazy {
-        AndroidOnDeviceSpeechRecognizer(this)
-    }
-
-    /** Local wake-phrase detector backed by Android's strict on-device speech recognizer. */
-    val voiceWakeupDetector: VoiceWakeupDetector by lazy {
-        LocalSpeechWakeupDetector(
-            localSpeechRecognizer = wakeupSpeechRecognizer,
-            scope = CoroutineScope(SupervisorJob() + Dispatchers.Main.immediate),
-        )
+    /** Raw microphone audio for wake-up never enters the system dictation service. */
+    internal val voiceWakeupDetector by lazy {
+        PersonalWakeDetector(this, ioScope) { !sessionLockManager.requiresUnlock }
     }
 
     /** Android foreground-service controller for guarded local wake-word startup. */
@@ -536,10 +657,17 @@ class ZeroClawApplication :
         AndroidVoiceWakeupServiceController(this)
     }
 
-    /** Local-only speech synthesizer for assistant previews and popup speech output. */
+    /** Only initialize the system engine when choosing or playing a voice. */
+    internal val phoneSpeechDriver by lazy {
+        AndroidLocalSpeechOutputDriver(this, localVoiceCatalogRepository::offerPhoneVoice)
+    }
+
+    /** Local-only speech synthesizer for assistant previews and spoken answers. */
     val localSpeechSynthesizer: LocalSpeechSynthesizer by lazy {
         val voiceDeviceProfile = AndroidVoiceDeviceProfile.current(this)
         LocalSpeechOutputAdapter(
+            audioManager = getSystemService(android.media.AudioManager::class.java),
+            phoneVoiceStatus = phoneSpeechDriver.status,
             driver =
                 CompositeLocalSpeechOutputDriver(
                     drivers =
@@ -553,7 +681,7 @@ class ZeroClawApplication :
                                 deviceTier = voiceDeviceProfile.tier,
                                 firstAudioTimeoutMs = defaultFirstAudioTimeoutMs(voiceDeviceProfile.tier),
                             ),
-                            AndroidLocalSpeechOutputDriver(this),
+                            phoneSpeechDriver,
                         ),
                     scope = CoroutineScope(SupervisorJob() + Dispatchers.Default),
                     routingPolicy =
@@ -587,6 +715,7 @@ class ZeroClawApplication :
 
     /** Completes when native libraries (SQLCipher + zeroclaw) are loaded on a background thread. */
     private val nativeLibrariesReady = CompletableDeferred<Unit>()
+    private val workManagerReady = CompletableDeferred<Unit>()
 
     /** Initialized in onCreate; used for all background coroutine work. */
     private lateinit var ioScope: CoroutineScope
@@ -638,15 +767,18 @@ class ZeroClawApplication :
         AppHttpClientFactory.create()
     }
 
+    internal val composioConnect by lazy {
+        ComposioConnect(sharedHttpClient, EncryptedComposioStore(this), settingsRepository) {
+            refreshCommands.tryEmit(RefreshCommand.Tools)
+        }
+    }
+
     override val workManagerConfiguration: Configuration
         get() =
             AppWorkManagerConfigurationFactory.create(debug = BuildConfig.DEBUG)
 
     override fun onCreate() {
         super.onCreate()
-        AppStartupTrace.section("workmanager_initialize") {
-            WorkManager.initialize(this, workManagerConfiguration)
-        }
 
         agentStatusRepository = AgentStatusRepository()
         daemonBridge = DaemonServiceBridge(filesDir.absolutePath, agentStatusRepository)
@@ -664,14 +796,29 @@ class ZeroClawApplication :
 
         estopRepository = EstopRepository(scope = ioScope)
 
-        // All heavy I/O (native library loading, web asset extraction, sandbox server
-        // startup) is moved to a background thread to prevent ANR under memory pressure.
+        // WorkManager initialization touches disk and should never block
+        // Application.onCreate / the first frame. Deferred tasks await
+        // workManagerReady before scheduling any work.
+        ioScope.launch {
+            AppStartupTrace.section("workmanager_initialize") {
+                runCatching {
+                    WorkManager.initialize(this@ZeroClawApplication, workManagerConfiguration)
+                }.onFailure { error ->
+                    Log.w(TAG, "WorkManager initialization failed", error)
+                }
+                workManagerReady.complete(Unit)
+            }
+        }
+
+        // All heavy I/O (native library loading, sandbox server startup) is moved
+        // to a background thread to prevent ANR under memory pressure.
         ioScope.launch {
             AppStartupTrace.section("native_runtime_gate_create") {
                 nativeRuntimeGate = NativeRuntimeGate()
             }
             AppStartupTrace.section("native_runtime_load_libraries") {
                 nativeRuntimeGate.loadLibraries()
+                com.zeroclaw.ffi.registerComposioHandler(composioConnect)
             }
             nativeLibrariesReady.complete(Unit)
 
@@ -686,8 +833,17 @@ class ZeroClawApplication :
                 publishInternalSandboxBridgeTokenToNativeEnv()
             }
 
-            AppStartupTrace.section("sandbox_bridge_start") {
+            AppStartupTrace.suspendSection("sandbox_bridge_start") {
                 try {
+                    // Wait briefly for the settings collector so the configured
+                    // background timeout is applied before the server starts.
+                    val settings =
+                        withTimeoutOrNull(SANDBOX_BRIDGE_SETTINGS_WAIT_MS) {
+                            settingsRepository.settings.first()
+                        }
+                    if (settings != null) {
+                        sandboxBridgeTimeoutSecs = settings.linuxSandboxTimeoutSecs.toLong()
+                    }
                     sandboxBridgeServer.start(NanoHTTPD.SOCKET_READ_TIMEOUT, true)
                 } catch (e: java.io.IOException) {
                     Log.w(TAG, "SandboxBridgeServer failed to start: ${e.message}")
@@ -697,12 +853,6 @@ class ZeroClawApplication :
             AppStartupTrace.section("native_runtime_verify_and_overlay") {
                 nativeRuntimeGate.verifyCrateVersion()
                 nativeRuntimeGate.installBundledConfigOverlay(this@ZeroClawApplication)
-            }
-
-            withContext(Dispatchers.IO) {
-                AppStartupTrace.section("web_assets_extract") {
-                    ExternalZeroClawConfig.extractWebAssets(this@ZeroClawApplication)
-                }
             }
 
             initializeDatabaseAsync(ioScope)
@@ -719,8 +869,10 @@ class ZeroClawApplication :
                 cacheRoot = File(cacheDir, "skills-marketplace"),
             )
         val termuxToolCatalog = TermuxToolCatalog(
-                            termuxRuntimeStatusProvider,
-                        )
+            termuxRuntimeStatusProvider,
+        )
+        val accountSandboxToolCatalog = AccountSandboxToolCatalog(accountSandboxManager)
+        val linuxDesktopToolCatalog = LinuxDesktopToolCatalog(linuxDesktopManager)
         toolsBridge =
             ToolsBridge(
                 appOwnedToolCatalog =
@@ -729,15 +881,34 @@ class ZeroClawApplication :
                         ProotToolCatalog(
                             sandboxManager = linuxSandboxManager,
                         ),
+                        accountSandboxToolCatalog,
+                        linuxDesktopToolCatalog,
                     ),
             )
         ioScope.launch {
             settingsRepository.settings.collect { settings ->
+                sandboxBridgeTimeoutSecs = settings.linuxSandboxTimeoutSecs.toLong()
                 termuxToolCatalog.setPluginEnabled(settings.termuxEnabled)
                 publishTermuxEnabledToNativeEnv(settings.termuxEnabled)
+                accountSandboxToolCatalog.setPluginEnabled(settings.accountSandboxEnabled)
+                accountSandboxManager.updatePolicy(
+                    allowedDomains = settings.accountSandboxAllowedDomains,
+                    maxActionsPerHour = settings.accountSandboxMaxActionsPerHour,
+                )
+                publishAccountSandboxEnabledToNativeEnv(settings.accountSandboxEnabled)
+                if (!settings.accountSandboxEnabled) {
+                    ioScope.launch { runCatching { accountSandboxManager.stopIfActive() } }
+                }
+                linuxDesktopToolCatalog.setPluginEnabled(settings.linuxDesktopEnabled)
+                publishLinuxDesktopEnabledToNativeEnv(settings.linuxDesktopEnabled)
+                if (!settings.linuxDesktopEnabled) {
+                    ioScope.launch { runCatching { linuxDesktopManager.stopIfActive() } }
+                }
             }
         }
         memoryBridge = MemoryBridge()
+        // Lifecycle observers are registered on the main thread and the
+        // Disk I/O-backed managers scan their rootfs lazily in the background.
         sessionLockManager = SessionLockManager(settingsRepository.settings, ioScope)
         ProcessLifecycleOwner.get().lifecycle.addObserver(sessionLockManager)
         voiceWakeupStartupCoordinator =
@@ -794,9 +965,24 @@ class ZeroClawApplication :
         conversationHistoryRepository = RoomConversationHistoryRepository(database.conversationDao())
         agentRepository = RoomAgentRepository(database, syncRepository)
         pluginRepository = RoomPluginRepository(database.pluginDao(), syncRepository)
+        // A browser login or expired grant can change the switch outside the plugins screen.
+        ioScope.launch {
+            settingsRepository.settings
+                .distinctUntilChangedBy { Triple(it.composioEnabled, it.composioAccountSelected, it.composioApiKey) }
+                .collect { settings ->
+                    val id = OfficialPlugins.COMPOSIO
+                    if (pluginRepository.getById(id)?.isEnabled != settings.composioEnabled) {
+                        pluginRepository.setEnabled(id, settings.composioEnabled)
+                    }
+                    composioConnect.settingsChanged(settings)
+                    refreshCommands.tryEmit(RefreshCommand.Tools)
+                }
+        }
         channelConfigRepository = createChannelConfigRepository()
         terminalEntryRepository =
             RoomTerminalEntryRepository(database.terminalEntryDao(), ioScope)
+        routineRepository = RoutineRepository(database.routineDao())
+        routineProposalRepository = RoutineProposalRepository(database.routineProposalDao())
         
         // Initialize advanced memory system
         val semanticService = SemanticSimilarityService()
@@ -986,16 +1172,47 @@ class ZeroClawApplication :
         val ioDispatcher: CoroutineDispatcher = Dispatchers.IO
         val ioScope = CoroutineScope(SupervisorJob() + ioDispatcher)
 
-        AppStartupTasks.startDeferredWorkManagerTasks(
-            context = this,
-            scope = ioScope,
-            repositoriesReady = repositoriesReady,
-            settingsRepository = settingsRepository,
-            syncRepository = syncRepository,
-        )
+        ioScope.launch {
+            workManagerReady.await()
+            AppStartupTasks.startDeferredWorkManagerTasks(
+                context = this@ZeroClawApplication,
+                scope = this,
+                repositoriesReady = repositoriesReady,
+                settingsRepository = settingsRepository,
+                syncRepository = syncRepository,
+            )
+        }
+
+        ensureRoutineTriggersStarted()
 
         initializeDeferredTermuxBridgeSupervision(ioScope)
         Log.d(TAG, "Termux bridge startup is demand-driven.")
+    }
+
+    @Volatile
+    private var routineTriggersStartRequested = false
+
+    /** Last known sandbox timeout (seconds) captured by the settings collector. */
+    @Volatile
+    private var sandboxBridgeTimeoutSecs: Long = 0L
+
+    /**
+     * Starts the routine trigger coordinator once repositories are ready.
+     *
+     * Safe to call from the launcher activity and the accessibility service,
+     * which may bind before the app UI is opened. Repeated calls are ignored.
+     */
+    fun ensureRoutineTriggersStarted() {
+        if (routineTriggersStartRequested) return
+        synchronized(this) {
+            if (routineTriggersStartRequested) return
+            routineTriggersStartRequested = true
+        }
+        ioScope.launch {
+            repositoriesReady.first { it }
+            workManagerReady.await()
+            routineTriggerCoordinator.start(ioScope)
+        }
     }
 
     fun isColdStartCriticalPathActive(
@@ -1037,6 +1254,24 @@ class ZeroClawApplication :
         }
     }
 
+    /** Publishes whether account sandbox tools should be registered in sessions. */
+    private fun publishAccountSandboxEnabledToNativeEnv(enabled: Boolean) {
+        try {
+            Os.setenv(ACCOUNT_SANDBOX_ENABLED_ENV, if (enabled) "1" else "0", true)
+        } catch (e: ErrnoException) {
+            Log.w(TAG, "Failed to publish account sandbox enabled flag to native runtime: ${e.message}")
+        }
+    }
+
+    /** Publishes whether Linux Desktop tools should be registered in sessions. */
+    private fun publishLinuxDesktopEnabledToNativeEnv(enabled: Boolean) {
+        try {
+            Os.setenv(LINUX_DESKTOP_ENABLED_ENV, if (enabled) "1" else "0", true)
+        } catch (e: ErrnoException) {
+            Log.w(TAG, "Failed to publish Linux Desktop enabled flag to native runtime: ${e.message}")
+        }
+    }
+
     private fun publishInternalSandboxBridgeTokenToNativeEnv() {
         try {
             Os.setenv(SANDBOX_BRIDGE_TOKEN_ENV, internalSandboxBridgeToken, true)
@@ -1045,6 +1280,11 @@ class ZeroClawApplication :
                 "http://127.0.0.1:${SandboxBridgeServer.DEFAULT_PORT}",
                 true,
             )
+            // Account sandbox and Linux Desktop tools are opt-in; the settings
+            // collector keeps these flags in sync after DataStore emits the
+            // user's settings.
+            Os.setenv(ACCOUNT_SANDBOX_ENABLED_ENV, "0", true)
+            Os.setenv(LINUX_DESKTOP_ENABLED_ENV, "0", true)
         } catch (e: ErrnoException) {
             Log.w(TAG, "Failed to publish sandbox bridge token to native runtime: ${e.message}")
         }
@@ -1156,6 +1396,7 @@ class ZeroClawApplication :
     companion object {
         private const val TAG = "ZeroAssistApp"
         private const val DB_QUERY_TIMEOUT_MS = 5000L
+        private const val SANDBOX_BRIDGE_SETTINGS_WAIT_MS = 1500L
         private const val DISK_CACHE_SIZE_BYTES = 512L * 1024 * 1024
         private const val MEMORY_CACHE_PERCENT = 0.25
         private const val STALE_OAUTH_PROVIDER = "openai"
@@ -1167,5 +1408,7 @@ class ZeroClawApplication :
         private const val TERMUX_BRIDGE_TOKEN_PREF_KEY = "bridge_token"
         private const val SANDBOX_BRIDGE_TOKEN_ENV = "ZERO_ASSIST_SANDBOX_BRIDGE_TOKEN"
         private const val SANDBOX_BRIDGE_BASE_URL_ENV = "ZERO_ASSIST_SANDBOX_BRIDGE_BASE_URL"
+        private const val ACCOUNT_SANDBOX_ENABLED_ENV = "ZERO_ASSIST_ACCOUNT_SANDBOX_ENABLED"
+        private const val LINUX_DESKTOP_ENABLED_ENV = "ZERO_ASSIST_LINUX_DESKTOP_ENABLED"
     }
 }

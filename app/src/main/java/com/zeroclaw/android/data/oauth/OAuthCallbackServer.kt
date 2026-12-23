@@ -12,7 +12,7 @@ import kotlinx.coroutines.CompletableDeferred
 import kotlinx.coroutines.withTimeoutOrNull
 
 /**
- * Result of a successful OAuth redirect callback.
+ * Result of an OAuth redirect callback.
  *
  * Extracted from the query parameters of the authorization server's
  * redirect to the loopback callback URI.
@@ -21,11 +21,15 @@ import kotlinx.coroutines.withTimeoutOrNull
  *   [OpenAiOAuthManager.exchangeCodeForTokens].
  * @property state CSRF state nonce that must match the value from the
  *   original [PkceState].
+ * @property denied True if the expected authorization redirect carried an OAuth error.
  */
 data class OAuthCallbackResult(
     val code: String,
     val state: String,
-)
+    val denied: Boolean = false,
+) {
+    override fun toString(): String = "OAuthCallbackResult(denied=$denied)"
+}
 
 /**
  * Lightweight HTTP server that listens on localhost for the OAuth redirect
@@ -41,19 +45,22 @@ data class OAuthCallbackResult(
  *   matching the upstream Rust implementation.
  * @param timeoutMs Maximum time in milliseconds to wait for the callback before
  *   returning null. Defaults to [DEFAULT_TIMEOUT_MS] (120 seconds).
+ * @param expectedState When supplied, validate the state and loopback authority before
+ *   accepting a success or denial. Unexpected requests leave the listener running.
  */
 class OAuthCallbackServer(
     private val port: Int = DEFAULT_PORT,
     private val timeoutMs: Long = DEFAULT_TIMEOUT_MS,
+    private val expectedState: String? = null,
 ) {
     /** The actual TCP port this server is bound to. */
-    val boundPort: Int get() = port
+    val boundPort: Int get() = httpServer.listeningPort.takeIf { it > 0 } ?: port
 
     /** Deferred that completes when the callback is received or the server is stopped. */
     private val result = CompletableDeferred<OAuthCallbackResult?>()
 
     /** Inner NanoHTTPD server instance. */
-    private val httpServer = CallbackHttpServer(port, result)
+    private val httpServer = CallbackHttpServer(port, result, expectedState)
 
     /**
      * Starts the loopback HTTP server, binding to localhost on [port].
@@ -103,6 +110,7 @@ class OAuthCallbackServer(
     private class CallbackHttpServer(
         port: Int,
         private val deferred: CompletableDeferred<OAuthCallbackResult?>,
+        private val expectedState: String?,
     ) : NanoHTTPD(LOOPBACK_HOST, port) {
         /**
          * Handles incoming HTTP requests.
@@ -115,7 +123,9 @@ class OAuthCallbackServer(
          * @return An HTML response indicating success or failure.
          */
         override fun serve(session: IHTTPSession): Response {
-            if (session.uri != CALLBACK_PATH) {
+            if (session.uri != CALLBACK_PATH || session.method != Method.GET ||
+                (expectedState != null && session.headers["host"] != "$LOOPBACK_HOST:$listeningPort")
+            ) {
                 return newFixedLengthResponse(
                     Response.Status.BAD_REQUEST,
                     NanoHTTPD.MIME_HTML,
@@ -124,10 +134,14 @@ class OAuthCallbackServer(
             }
 
             val parameters = session.parameters
-            val code = parameters["code"]?.firstOrNull()
-            val state = parameters["state"]?.firstOrNull()
+            val code = parameters["code"]?.singleOrNull()
+            val state = parameters["state"]?.singleOrNull()
+            val denied = expectedState != null && parameters.containsKey("error")
 
-            if (code.isNullOrEmpty() || state.isNullOrEmpty()) {
+            // Ignore stray requests. An invalid state must not consume the pending login.
+            if (state.isNullOrBlank() || (expectedState != null && state != expectedState) ||
+                (!denied && code.isNullOrBlank()) || (denied && parameters.containsKey("code"))
+            ) {
                 return newFixedLengthResponse(
                     Response.Status.BAD_REQUEST,
                     NanoHTTPD.MIME_HTML,
@@ -135,13 +149,18 @@ class OAuthCallbackServer(
                 )
             }
 
-            deferred.complete(OAuthCallbackResult(code = code, state = state))
+            if (!deferred.complete(OAuthCallbackResult(code.orEmpty(), state, denied))) {
+                return newFixedLengthResponse(Response.Status.BAD_REQUEST, MIME_HTML, BAD_REQUEST_HTML)
+            }
 
             return newFixedLengthResponse(
                 Response.Status.OK,
                 NanoHTTPD.MIME_HTML,
-                SUCCESS_HTML,
-            )
+                if (denied) DENIED_HTML else SUCCESS_HTML,
+            ).apply {
+                addHeader("Cache-Control", "no-store")
+                addHeader("Referrer-Policy", "no-referrer")
+            }
         }
     }
 
@@ -164,8 +183,12 @@ class OAuthCallbackServer(
 
         /** HTML response body for a successful callback. */
         private const val SUCCESS_HTML =
-            "<html><body><h1>Login successful!</h1>" +
-                "<p>You can close this tab.</p></body></html>"
+            "<html><meta name='viewport' content='width=device-width,initial-scale=1'>" +
+                "<body><h1>Return to Zero-Assist</h1><p>Close this tab to check your connection.</p></body></html>"
+
+        private const val DENIED_HTML =
+            "<html><meta name='viewport' content='width=device-width,initial-scale=1'>" +
+                "<body><h1>Sign-in canceled</h1><p>Return to Zero-Assist to try again.</p></body></html>"
 
         /** HTML response body when the request path is wrong. */
         private const val BAD_REQUEST_HTML =

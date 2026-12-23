@@ -32,19 +32,25 @@ fun Modifier.shimmer(
     targetColor: Color = Color.White.copy(alpha = 0.2f)
 ): Modifier = composed {
     if (!showShimmer) return@composed this
+    val isPowerSave = com.zeroclaw.android.util.LocalPowerSaveMode.current
 
     var size by remember { mutableStateOf(IntSize.Zero) }
-    val transition = rememberInfiniteTransition(label = "shimmer")
-    
-    val startOffsetX by transition.animateFloat(
-        initialValue = -2 * size.width.toFloat(),
-        targetValue = 2 * size.width.toFloat(),
-        animationSpec = infiniteRepeatable(
-            animation = tween(TWEEN_DURATION_MS, easing = LinearEasing),
-            repeatMode = RepeatMode.Restart
-        ),
-        label = "shimmer_offset"
-    )
+    val startOffsetX =
+        if (isPowerSave) {
+            0f
+        } else {
+            val transition = rememberInfiniteTransition(label = "shimmer")
+            val animated by transition.animateFloat(
+                initialValue = -2 * size.width.toFloat(),
+                targetValue = 2 * size.width.toFloat(),
+                animationSpec = infiniteRepeatable(
+                    animation = tween(TWEEN_DURATION_MS, easing = LinearEasing),
+                    repeatMode = RepeatMode.Restart
+                ),
+                label = "shimmer_offset"
+            )
+            animated
+        }
 
     background(
         brush = Brush.linearGradient(

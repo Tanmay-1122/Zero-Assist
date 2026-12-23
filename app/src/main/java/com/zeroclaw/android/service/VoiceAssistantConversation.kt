@@ -6,6 +6,7 @@
 
 package com.zeroclaw.android.service
 
+import com.zeroclaw.android.service.askuser.AskUserScope
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.sync.Mutex
 import kotlinx.coroutines.sync.withLock
@@ -82,7 +83,7 @@ class ZeroClawVoiceAssistantConversation(
         }
     }
 
-    private fun sendVoiceTurn(
+    private suspend fun sendVoiceTurn(
         transcript: String,
         onNextSpokenSentence: (String) -> Unit,
         trace: VoiceTurnTrace,
@@ -98,48 +99,51 @@ class ZeroClawVoiceAssistantConversation(
             ensureSessionStarted()
             trace.mark("native_session_ready")
             trace.mark("conversation_send_started")
-            sessionBridge.send(
-                message = voiceModeMessage(transcript),
-                imageData = emptyList(),
-                mimeTypes = emptyList(),
-                listener =
-                    object : ConversationSessionListener {
-                        override fun onResponseChunk(text: String) {
-                            if (text.isNotEmpty()) {
-                                trace.markOnce("conversation_first_token")
-                                streamedResponse.append(text)
-                                val batch =
-                                    nextCompleteSpokenSentences(
-                                        text = streamedResponse.toString(),
-                                        startIndex = streamedSpokenUpTo,
-                                        remainingSentenceBudget =
-                                            MAX_SPOKEN_RESPONSE_SENTENCES - streamedSentenceCount,
-                                    )
-                                streamedSpokenUpTo = batch.consumedUpTo
-                                streamedSentenceCount += batch.sentences.size
-                                batch.sentences.forEach { sentence ->
-                                    trace.markOnce("conversation_first_complete_sentence")
-                                    onNextSpokenSentence(sentence)
+            AskUserScope.withScope(AskUserScope.VOICE_SCOPE) {
+                sessionBridge.send(
+                    message = voiceModeMessage(transcript),
+                    imageData = emptyList(),
+                    mimeTypes = emptyList(),
+                    listener =
+                        object : ConversationSessionListener {
+                            override fun onResponseChunk(text: String) {
+                                if (text.isNotEmpty()) {
+                                    trace.markOnce("conversation_first_token")
+                                    streamedResponse.append(text)
+                                    val batch =
+                                        nextCompleteSpokenSentences(
+                                            text = streamedResponse.toString(),
+                                            startIndex = streamedSpokenUpTo,
+                                            remainingSentenceBudget =
+                                                MAX_SPOKEN_RESPONSE_SENTENCES -
+                                                    streamedSentenceCount,
+                                        )
+                                    streamedSpokenUpTo = batch.consumedUpTo
+                                    streamedSentenceCount += batch.sentences.size
+                                    batch.sentences.forEach { sentence ->
+                                        trace.markOnce("conversation_first_complete_sentence")
+                                        onNextSpokenSentence(sentence)
+                                    }
                                 }
                             }
-                        }
 
-                        override fun onComplete(fullResponse: String) {
-                            trace.mark("conversation_complete")
-                            completionText = fullResponse
-                        }
+                            override fun onComplete(fullResponse: String) {
+                                trace.mark("conversation_complete")
+                                completionText = fullResponse
+                            }
 
-                        override fun onError(error: String) {
-                            trace.mark("conversation_error", "message=${error.take(80)}")
-                            reportedError = error
-                        }
+                            override fun onError(error: String) {
+                                trace.mark("conversation_error", "message=${error.take(80)}")
+                                reportedError = error
+                            }
 
-                        override fun onCancelled() {
-                            trace.mark("conversation_cancelled")
-                            reportedError = "Voice request cancelled."
-                        }
-                    },
-            )
+                            override fun onCancelled() {
+                                trace.mark("conversation_cancelled")
+                                reportedError = "Voice request cancelled."
+                            }
+                        },
+                )
+            }
 
             val spokenResponse = spokenResponseText(completionText.ifBlank { streamedResponse.toString() })
             when {

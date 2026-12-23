@@ -141,7 +141,9 @@ class PluginsViewModel(
         viewModelScope.launch {
             try {
                 val toolSpecs = app.toolsBridge.listTools()
-                _tools.value = toolSpecs.map { it.toPluginModel() }
+                // The official Composio plugin owns its discovered tools. They have
+                // individual entries in Tools, but no separate Room configuration.
+                _tools.value = toolSpecs.filterNot { it.source == "composio" }.map { it.toPluginModel() }
             } catch (_: Exception) {
                 // Daemon not running — tools will appear as available once started
             }
@@ -218,6 +220,10 @@ class PluginsViewModel(
                     installGoogleWorkspace()
                 } else if (pluginId == OfficialPlugins.TERMUX) {
                     installTermux()
+                } else if (pluginId == OfficialPlugins.ACCOUNT_SANDBOX) {
+                    app.accountSandboxManager.installAndAwait()
+                } else if (pluginId == OfficialPlugins.LINUX_DESKTOP) {
+                    app.linuxDesktopManager.installAndAwait()
                 }
                 repository.install(pluginId)
             } catch (e: Exception) {
@@ -306,6 +312,15 @@ class PluginsViewModel(
             try {
                 if (pluginId == OfficialPlugins.LINUX_SANDBOX) {
                     app.linuxSandboxManager.reset()
+                } else if (pluginId == OfficialPlugins.ACCOUNT_SANDBOX) {
+                    // Stop the supervisor but keep the account profile so the
+                    // user can disconnect explicitly. Official plugins cannot be
+                    // uninstalled from the UI; this path is defensive.
+                    app.accountSandboxManager.stop()
+                } else if (pluginId == OfficialPlugins.LINUX_DESKTOP) {
+                    // Stop the desktop supervisor but keep the persistent
+                    // desktop workspace for the next session.
+                    app.linuxDesktopManager.stopIfActive()
                 }
                 repository.uninstall(pluginId)
             } catch (e: Exception) {
@@ -411,7 +426,9 @@ class PluginsViewModel(
         if (!settingUpdated) return
 
         repository.setEnabled(plugin.id, enabled)
-        app.daemonBridge.markRestartRequired()
+        if (plugin.id != OfficialPlugins.COMPOSIO || !settingsRepository.settings.first().composioAccountSelected) {
+            app.daemonBridge.markRestartRequired()
+        }
     }
 
     /** Returns the Google sign-in Intent. */

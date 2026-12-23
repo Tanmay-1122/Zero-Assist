@@ -101,6 +101,7 @@ class ZeroClawDaemonService : Service() {
     private val retryPolicy = RetryPolicy()
 
     private var statusPollJob: Job? = null
+    private var oauthHoldJob: Job? = null
     private var startPreparationJob: Job? = null
     private var startJob: Job? = null
     private var wakeLock: PowerManager.WakeLock? = null
@@ -173,6 +174,7 @@ class ZeroClawDaemonService : Service() {
             ACTION_STOP -> handleStop()
             ACTION_RETRY -> handleRetry()
             ACTION_OAUTH_HOLD -> handleOAuthHold()
+            ACTION_RELEASE_OAUTH_HOLD -> releaseOAuthHold()
             null -> handleStickyRestart()
         }
         return START_STICKY
@@ -252,6 +254,8 @@ class ZeroClawDaemonService : Service() {
     }
 
     private fun handleStartFromSettings(restoredAfterProcessDeath: Boolean) {
+        oauthHoldJob?.cancel()
+        oauthHoldJob = null
         val notification =
             notificationManager.buildNotification(ServiceState.STARTING)
         startForegroundCompat(
@@ -409,14 +413,7 @@ class ZeroClawDaemonService : Service() {
         SettingsTomlConfigFactory.fromSettings(
             settings = settings,
             apiKey = apiKey,
-        ).let { config ->
-            val webDir = ExternalZeroClawConfig.webDistDir(this)
-            if (java.io.File(webDir, "index.html").isFile) {
-                config.copy(gatewayWebDistDir = webDir)
-            } else {
-                config
-            }
-        }
+        )
 
     /**
      * Resolves all enabled agents into [AgentTomlEntry] instances and builds
@@ -464,6 +461,11 @@ class ZeroClawDaemonService : Service() {
             try {
                 com.zeroclaw.ffi.unregisterSharedFolderHandler()
                 com.zeroclaw.ffi.unregisterDeviceControlHandler()
+                com.zeroclaw.ffi.unregisterRoutineHandler()
+                com.zeroclaw.ffi.unregisterAskUserHandler()
+                com.zeroclaw.android.service.askuser.AskUserCoordinator.cancelPending(
+                    com.zeroclaw.android.service.askuser.AskUserResult.REASON_CANCELLED,
+                )
                 bridge.stop()
                 if (bindRepositoriesIfReady(application as ZeroClawApplication)) {
                     activityRepository.record(
@@ -507,7 +509,7 @@ class ZeroClawDaemonService : Service() {
      * Without this hold, the loopback OAuth callback server would be
      * frozen and unable to receive the redirect.
      *
-     * A safety timeout of [OAUTH_HOLD_TIMEOUT_MS] (120 seconds) ensures
+     * A safety timeout of [OAUTH_HOLD_TIMEOUT_MS] ensures
      * the service does not remain in foreground indefinitely if the OAuth
      * flow is abandoned.
      */
@@ -522,13 +524,21 @@ class ZeroClawDaemonService : Service() {
             DaemonNotificationManager.NOTIFICATION_ID,
             notification,
         )
-        serviceScope.launch {
+        oauthHoldJob?.cancel()
+        oauthHoldJob = serviceScope.launch {
             delay(OAUTH_HOLD_TIMEOUT_MS)
-            if (bridge.serviceState.value != ServiceState.RUNNING) {
-                Log.w(TAG, "OAuth hold timed out after ${OAUTH_HOLD_TIMEOUT_MS}ms")
-                stopForeground(STOP_FOREGROUND_REMOVE)
-                stopSelf()
-            }
+            releaseOAuthHold()
+        }
+    }
+
+    private fun releaseOAuthHold() {
+        oauthHoldJob?.cancel()
+        oauthHoldJob = null
+        if (bridge.serviceState.value in setOf(ServiceState.STOPPED, ServiceState.ERROR) &&
+            startPreparationJob?.isActive != true && startJob?.isActive != true
+        ) {
+            stopForeground(STOP_FOREGROUND_REMOVE)
+            stopSelf()
         }
     }
 
@@ -609,6 +619,14 @@ class ZeroClawDaemonService : Service() {
                                     context = this@ZeroClawDaemonService,
                                     daemonBridge = (application as ZeroClawApplication).daemonBridge,
                                 )
+                            )
+                            com.zeroclaw.ffi.registerRoutineHandler(
+                                com.zeroclaw.android.service.routine.RoutineToolCallbackHandler(
+                                    context = this@ZeroClawDaemonService,
+                                )
+                            )
+                            com.zeroclaw.ffi.registerAskUserHandler(
+                                com.zeroclaw.android.service.askuser.AskUserCallbackHandler()
                             )
                             bridge.start(
                                 configToml = configToml,
@@ -914,6 +932,7 @@ class ZeroClawDaemonService : Service() {
          * The hold has a [OAUTH_HOLD_TIMEOUT_MS] safety timeout.
          */
         const val ACTION_OAUTH_HOLD = "com.zeroclaw.android.action.OAUTH_HOLD"
+        const val ACTION_RELEASE_OAUTH_HOLD = "com.zeroclaw.android.action.RELEASE_OAUTH_HOLD"
 
         private const val TAG = "ZeroClawDaemonService"
         private const val POLL_INTERVAL_FOREGROUND_MS = 5_000L
@@ -922,7 +941,7 @@ class ZeroClawDaemonService : Service() {
         private const val WAKE_LOCK_TIMEOUT_MS = 180_000L
         private const val RESTART_DELAY_MS = 5_000L
         private const val RESTART_REQUEST_CODE = 42
-        private const val OAUTH_HOLD_TIMEOUT_MS = 120_000L
+        private const val OAUTH_HOLD_TIMEOUT_MS = 360_000L
         private val VALID_PORT_RANGE = 1..65535
     }
 }

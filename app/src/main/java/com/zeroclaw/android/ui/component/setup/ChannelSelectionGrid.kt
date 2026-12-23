@@ -16,6 +16,7 @@ import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.height
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.size
+import androidx.compose.foundation.layout.width
 import androidx.compose.foundation.lazy.grid.GridCells
 import androidx.compose.foundation.lazy.grid.LazyVerticalGrid
 import androidx.compose.foundation.lazy.grid.items
@@ -38,6 +39,7 @@ import androidx.compose.ui.semantics.stateDescription
 import androidx.compose.ui.tooling.preview.Preview
 import androidx.compose.ui.unit.dp
 import com.zeroclaw.android.model.ChannelType
+import com.zeroclaw.android.ui.component.ChannelIcon
 import com.zeroclaw.android.ui.theme.ZeroClawTheme
 
 /** Number of columns in the channel selection grid. */
@@ -54,6 +56,12 @@ private val SelectedBorderWidth = 2.dp
 
 /** Size of the checkmark icon for configured channels. */
 private val CheckIconSize = 20.dp
+
+/** Size of the channel logo shown on each card. */
+private val ChannelLogoSize = 28.dp
+
+/** Spacing between the channel logo and its name. */
+private val ChannelLogoSpacing = 8.dp
 
 /** Spacing after the title. */
 private val TitleSpacing = 8.dp
@@ -226,6 +234,12 @@ private fun ChannelCard(
                     .fillMaxWidth()
                     .padding(CardPadding),
         ) {
+            ChannelIcon(
+                type = type,
+                size = ChannelLogoSize,
+            )
+            Spacer(modifier = Modifier.width(ChannelLogoSpacing))
+
             Text(
                 text = type.displayName,
                 style = MaterialTheme.typography.titleSmall,

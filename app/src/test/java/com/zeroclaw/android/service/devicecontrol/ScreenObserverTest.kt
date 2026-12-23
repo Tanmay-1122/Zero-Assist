@@ -170,15 +170,40 @@ class ScreenObserverTest {
                 enabled = true, bounds = Rect(0, 100, 100, 200), depth = 0,
             ),
         )
+        // Add a third node so the tree exceeds maxNodes and triggers ranking
+        // (small trees intentionally preserve input order for speed).
         every { mockService.currentPackage() } returns "com.test"
+        every { mockService.snapshot() } returns listOf(
+            UiNodeSnapshot(
+                index = 0, text = "Label", contentDescription = "",
+                className = "TextView", viewId = "", clickable = false,
+                editable = false, scrollable = false, checkable = false,
+                checked = false, focused = false, focusable = false,
+                enabled = true, bounds = Rect(0, 0, 100, 100), depth = 0,
+            ),
+            UiNodeSnapshot(
+                index = 1, text = "Button", contentDescription = "",
+                className = "Button", viewId = "", clickable = true,
+                editable = false, scrollable = false, checkable = false,
+                checked = false, focused = false, focusable = true,
+                enabled = true, bounds = Rect(0, 100, 100, 200), depth = 0,
+            ),
+            UiNodeSnapshot(
+                index = 2, text = "Caption", contentDescription = "",
+                className = "TextView", viewId = "", clickable = false,
+                editable = false, scrollable = false, checkable = false,
+                checked = false, focused = false, focusable = false,
+                enabled = true, bounds = Rect(0, 200, 100, 300), depth = 0,
+            ),
+        )
 
-        val observer = ScreenObserver()
+        val observer = ScreenObserver(maxNodes = 2)
         val (desc, _, _) = observer.describeWithFingerprint(mockService, "test")
 
         val buttonPos = desc.indexOf("Button")
         val labelPos = desc.indexOf("Label")
         // Button (clickable) should appear before Label (non-clickable) in ranked output
-        assertTrue(buttonPos < labelPos, "Actionable nodes should be ranked first")
+        assertTrue(buttonPos in 0 until labelPos, "Actionable nodes should be ranked first")
     }
 
     @Test

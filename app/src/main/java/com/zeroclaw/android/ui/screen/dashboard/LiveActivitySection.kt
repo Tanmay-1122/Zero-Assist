@@ -4,7 +4,6 @@
 
 package com.zeroclaw.android.ui.screen.dashboard
 
-import androidx.annotation.DrawableRes
 import androidx.compose.animation.AnimatedContent
 import androidx.compose.animation.AnimatedVisibility
 import androidx.compose.animation.expandVertically
@@ -55,11 +54,11 @@ import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
-import com.zeroclaw.android.R
 import com.zeroclaw.android.model.ActivityStatus
 import com.zeroclaw.android.model.LiveActivityItem
 import com.zeroclaw.android.model.ProcessingStep
 import com.zeroclaw.android.model.StepKind
+import com.zeroclaw.android.ui.component.channelIconRes
 import com.zeroclaw.android.ui.component.premiumPulse
 import com.zeroclaw.android.ui.theme.AppSuccess
 import com.zeroclaw.android.ui.theme.JetBrainsMonoFamily
@@ -175,7 +174,7 @@ private fun LiveActivityRow(item: LiveActivityItem) {
             // Channel icon with colored ring for status
             val iconRes = channelIconRes(item.channel)
             Box(contentAlignment = Alignment.BottomEnd) {
-                if (iconRes != 0) {
+                if (iconRes != null) {
                     Icon(
                         painter = painterResource(id = iconRes),
                         contentDescription = item.channel,
@@ -367,18 +366,6 @@ private fun StepRow(step: ProcessingStep) {
             color = MaterialTheme.colorScheme.onSurfaceVariant,
         )
     }
-}
-
-@DrawableRes
-private fun channelIconRes(channel: String): Int = when (channel.lowercase()) {
-    "telegram" -> R.drawable.ic_channel_telegram
-    "discord" -> R.drawable.ic_channel_discord
-    "slack" -> R.drawable.ic_channel_slack
-    "whatsapp" -> R.drawable.ic_channel_whatsapp
-    "email", "mail", "imap", "smtp" -> R.drawable.ic_channel_email
-    "signal" -> R.drawable.ic_channel_signal
-    "matrix" -> R.drawable.ic_channel_matrix
-    else -> 0
 }
 
 private const val MAX_VISIBLE = 3

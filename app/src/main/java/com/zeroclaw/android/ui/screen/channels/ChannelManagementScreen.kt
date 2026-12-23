@@ -51,12 +51,14 @@ import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
-import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
 import androidx.lifecycle.compose.collectAsStateWithLifecycle
 import androidx.lifecycle.viewmodel.compose.viewModel
 import com.zeroclaw.android.model.ChannelConfiguration
+import com.zeroclaw.android.ui.component.ChannelIcon
+import com.zeroclaw.android.ui.theme.AppSuccess
+import com.zeroclaw.android.ui.theme.AppWarning
 
 /**
  * Channel management screen for configuring integrations.
@@ -206,6 +208,13 @@ fun ChannelManagementScreen(
     }
 
     if (showChannelTypeSelector.value) {
+        val channelOptions =
+            listOf(
+                "Telegram" to "telegram",
+                "Discord" to "discord",
+                "Email" to "email",
+                "Local discovery" to "local_discovery",
+            )
         AlertDialog(
             onDismissRequest = { showChannelTypeSelector.value = false },
             title = { Text("Choose a channel type") },
@@ -213,19 +222,25 @@ fun ChannelManagementScreen(
                 Column {
                     Text("Select one of the most common integrations:")
                     Spacer(modifier = Modifier.height(12.dp))
-                    listOf("Telegram", "Discord", "Email", "Local discovery").forEach { type ->
+                    channelOptions.forEach { (label, channel) ->
                         Button(
                             onClick = {
-                                selectedChannelType.value = type
+                                selectedChannelType.value = label
                                 setupMessage.value =
-                                    "Ready to configure $type. Navigate to the channel setup screen to continue."
+                                    "Ready to configure $label. Navigate to the channel setup screen to continue."
                                 showChannelTypeSelector.value = false
                             },
                             modifier = Modifier
                                 .fillMaxWidth()
                                 .padding(vertical = 4.dp),
                         ) {
-                            Text(type)
+                            ChannelIcon(
+                                channel = channel,
+                                size = 20.dp,
+                                label = label,
+                            )
+                            Spacer(modifier = Modifier.width(8.dp))
+                            Text(label)
                         }
                     }
                 }
@@ -281,6 +296,12 @@ private fun ChannelListItem(
             horizontalArrangement = Arrangement.SpaceBetween,
             verticalAlignment = Alignment.CenterVertically,
         ) {
+            ChannelIcon(
+                channel = channel.type,
+                size = 32.dp,
+                label = channel.name.ifBlank { channel.type },
+            )
+            Spacer(modifier = Modifier.width(12.dp))
             Column(modifier = Modifier.weight(1f)) {
                 Row(verticalAlignment = Alignment.CenterVertically) {
                     Text(
@@ -302,10 +323,10 @@ private fun ChannelListItem(
                     verticalAlignment = Alignment.CenterVertically,
                 ) {
                     val statusColor = when (channel.connectionStatus) {
-                        "connected" -> Color.Green
-                        "disconnected" -> Color(0xFFD4A017)
-                        "error" -> Color.Red
-                        else -> Color.Gray
+                        "connected" -> AppSuccess
+                        "disconnected" -> AppWarning
+                        "error" -> MaterialTheme.colorScheme.error
+                        else -> MaterialTheme.colorScheme.outline
                     }
                     Box(
                         modifier = Modifier
@@ -371,15 +392,28 @@ private fun ChannelDetailCard(
                 horizontalArrangement = Arrangement.SpaceBetween,
                 verticalAlignment = Alignment.CenterVertically,
             ) {
-                Column {
-                    Text(
-                        text = channel.name,
-                        style = MaterialTheme.typography.titleMedium,
+                Row(
+                    verticalAlignment = Alignment.CenterVertically,
+                    modifier = Modifier.weight(1f),
+                ) {
+                    ChannelIcon(
+                        channel = channel.type,
+                        size = 36.dp,
+                        label = channel.name.ifBlank { channel.type },
                     )
-                    Text(
-                        text = "Type: ${channel.type}",
-                        style = MaterialTheme.typography.labelSmall,
-                    )
+                    Spacer(modifier = Modifier.width(12.dp))
+                    Column(modifier = Modifier.weight(1f)) {
+                        Text(
+                            text = channel.name,
+                            style = MaterialTheme.typography.titleMedium,
+                            maxLines = 1,
+                            overflow = TextOverflow.Ellipsis,
+                        )
+                        Text(
+                            text = "Type: ${channel.type}",
+                            style = MaterialTheme.typography.labelSmall,
+                        )
+                    }
                 }
                 IconButton(onClick = onClose) {
                     Icon(
@@ -418,7 +452,7 @@ private fun ChannelDetailCard(
                 Surface(
                     modifier = Modifier.fillMaxWidth(),
                     shape = RoundedCornerShape(4.dp),
-                    color = Color.Red.copy(alpha = 0.1f),
+                    color = MaterialTheme.colorScheme.errorContainer,
                 ) {
                     Row(
                         modifier = Modifier.padding(8.dp),
@@ -427,13 +461,14 @@ private fun ChannelDetailCard(
                         Icon(
                             imageVector = Icons.Default.Error,
                             contentDescription = null,
-                            tint = Color.Red,
+                            tint = MaterialTheme.colorScheme.error,
                             modifier = Modifier.size(16.dp),
                         )
                         Spacer(modifier = Modifier.width(8.dp))
                         Text(
                             text = errorMessage,
                             style = MaterialTheme.typography.labelSmall,
+                            color = MaterialTheme.colorScheme.onErrorContainer,
                         )
                     }
                 }

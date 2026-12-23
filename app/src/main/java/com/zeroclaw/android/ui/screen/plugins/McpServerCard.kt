@@ -34,11 +34,11 @@ import androidx.compose.material3.Text
 import androidx.compose.runtime.Composable
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
-import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
 import com.zeroclaw.android.model.McpServerEntry
 import com.zeroclaw.android.model.McpTransportType
+import com.zeroclaw.android.ui.theme.AppSuccess
 
 /**
  * Card displaying a single MCP server with status, transport badge, enable toggle,
@@ -81,7 +81,7 @@ fun McpServerCard(
                     },
                     contentDescription = null,
                     tint = when (status) {
-                        ServerStatus.CONNECTED -> Color(0xFF4CAF50)
+                        ServerStatus.CONNECTED -> AppSuccess
                         ServerStatus.ERROR -> MaterialTheme.colorScheme.error
                         ServerStatus.DISCONNECTED, ServerStatus.UNKNOWN ->
                             MaterialTheme.colorScheme.onSurfaceVariant

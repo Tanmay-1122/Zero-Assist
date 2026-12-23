@@ -175,6 +175,26 @@ interface AgentChatMessageDao {
         """
     )
     suspend fun completeStreamingMessage(messageId: String)
+
+    /**
+     * Fast-path update for a streaming message's text.
+     *
+     * Avoids the read-modify-write cycle and conversation metadata rebuild used
+     * by [insert]; callers flush at a bounded interval while tokens stream in.
+     * Only the content column is touched so completion (which clears
+     * `is_streaming`) can never be overwritten by a late streaming flush.
+     */
+    @Query(
+        """
+        UPDATE agent_chat_messages
+        SET content = :content
+        WHERE id = :messageId
+        """
+    )
+    suspend fun updateStreamingContent(
+        messageId: String,
+        content: String,
+    )
 }
 
 /**

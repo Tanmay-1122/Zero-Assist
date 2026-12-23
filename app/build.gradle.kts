@@ -149,6 +149,9 @@ android {
         compose = true
     }
 
+    // Map the bundled speech models directly from the APK, including on low-memory phones.
+    androidResources.noCompress += "onnx"
+
     composeCompiler {
         enableStrongSkippingMode = true
         reportsDestination = layout.buildDirectory.dir("compose-reports")

@@ -15,9 +15,11 @@
 uniffi::setup_scaffolding!();
 
 mod agents;
+mod ask_user_dispatch;
 mod auth_profiles;
 mod auto_delegate;
 mod bridge_registration;
+mod composio_dispatch;
 mod config_compat;
 mod cost;
 mod error;
@@ -44,6 +46,7 @@ mod task_classifier_ffi;
 mod termux_bridge_client;
 mod sandbox_bridge_client;
 mod device_control_dispatch;
+mod routine_dispatch;
 mod tools_browse;
 mod traces;
 mod types;
@@ -235,6 +238,44 @@ pub fn send_planner_completion(prompt: String) -> Result<String, FfiError> {
             });
         }
         runtime::send_planner_completion_inner(prompt)
+    })
+    .unwrap_or_else(|e| {
+        Err(FfiError::InternalPanic {
+            detail: panic_detail(&e),
+        })
+    })
+}
+
+/// One-shot LLM completion for internal planners with explicit prompts.
+///
+/// Like [`send_planner_completion`] but lets the caller provide both the
+/// system prompt (the JSON action protocol) and the user prompt (screen
+/// state), plus an optional timeout so a hung provider cannot pin the
+/// caller's thread indefinitely. `timeout_ms == 0` disables the timeout.
+///
+/// # Errors
+///
+/// Returns [`FfiError::ConfigError`] if prompt limits are exceeded,
+/// [`FfiError::StateError`] if providers are exhausted,
+/// [`FfiError::SpawnError`] on provider construction, timeout, or chat
+/// failure, or [`FfiError::InternalPanic`] on native unwind.
+#[uniffi::export]
+pub fn send_planner_completion_with_system(
+    system_prompt: String,
+    user_prompt: String,
+    timeout_ms: u64,
+) -> Result<String, FfiError> {
+    catch_unwind(|| {
+        if estop::is_engaged() {
+            return Err(FfiError::EstopEngaged {
+                detail: "Emergency stop is engaged. Resume before sending completions.".into(),
+            });
+        }
+        runtime::send_planner_completion_with_system_inner(
+            system_prompt,
+            user_prompt,
+            (timeout_ms > 0).then_some(timeout_ms),
+        )
     })
     .unwrap_or_else(|e| {
         Err(FfiError::InternalPanic {

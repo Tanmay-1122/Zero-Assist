@@ -6,6 +6,7 @@
 
 package com.zeroclaw.android.service
 
+import android.util.Log
 import androidx.room.withTransaction
 import com.zeroclaw.android.data.local.ZeroClawDatabase
 import com.zeroclaw.android.data.local.entity.AgentChatMessageEntity
@@ -25,11 +26,17 @@ import com.zeroclaw.android.model.AgentRole
 import com.zeroclaw.ffi.FfiException
 import java.util.Collections
 import java.util.UUID
+import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.CoroutineDispatcher
+import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.SupervisorJob
 import kotlinx.coroutines.flow.Flow
 import kotlinx.coroutines.flow.first
 import kotlinx.coroutines.flow.map
+import kotlinx.coroutines.launch
+import kotlinx.coroutines.sync.Mutex
+import kotlinx.coroutines.sync.withLock
 import kotlinx.coroutines.withContext
 import kotlinx.serialization.encodeToString
 import kotlinx.serialization.json.Json
@@ -59,21 +66,45 @@ class ConversationSessionManager(
     private val familyDao = database.agentFamilyDao()
     private val conversationDao = database.conversationDao()
     private val titleJobs = Collections.synchronizedSet(mutableSetOf<String>())
+    private val sessionMutex = Mutex()
+
+    /** Runs metadata finalization for chats the user just left without blocking the switch. */
+    private val finalizationScope = CoroutineScope(SupervisorJob() + ioDispatcher)
 
     /**
      * Resolves the requested family ID into a concrete conversation and marks it active.
      */
-    suspend fun resolveRequestedFamilyId(requestedFamilyId: String): String {
+    suspend fun resolveRequestedFamilyId(requestedFamilyId: String): String =
+        sessionMutex.withLock {
+            resolveRequestedFamilyIdLocked(requestedFamilyId)
+        }
+
+    /**
+     * Resolves the persisted active conversation, or creates one when none exists.
+     */
+    suspend fun ensureActiveConversation(): String = resolveRequestedFamilyId(ACTIVE_FAMILY_SENTINEL)
+
+    /**
+     * Ensures [requestedFamilyId] exists and marks it as the active conversation.
+     */
+    suspend fun switchToConversation(requestedFamilyId: String): String {
+        if (requestedFamilyId.isBlank() || requestedFamilyId == ACTIVE_FAMILY_SENTINEL) {
+            return ensureActiveConversation()
+        }
+        return resolveRequestedFamilyId(requestedFamilyId)
+    }
+
+    private suspend fun resolveRequestedFamilyIdLocked(requestedFamilyId: String): String {
         if (requestedFamilyId == ACTIVE_FAMILY_SENTINEL) {
             val activeFamilyId = activeConversationSessionRepository.activeFamilyId.first()
             if (!activeFamilyId.isNullOrBlank()) {
-                ensureConversationSession(activeFamilyId)
+                ensureConversationSessionLocked(activeFamilyId, markActive = false)
                 return activeFamilyId
             }
-            return createNewSession()
+            return createNewSessionLocked()
         }
 
-        ensureConversationSession(requestedFamilyId)
+        ensureConversationSessionLocked(requestedFamilyId, markActive = false)
         activeConversationSessionRepository.setActiveFamilyId(requestedFamilyId)
         return requestedFamilyId
     }
@@ -81,7 +112,9 @@ class ConversationSessionManager(
     /**
      * Creates and activates a brand-new persisted session.
      */
-    suspend fun createNewSession(): String {
+    suspend fun createNewSession(): String = sessionMutex.withLock { createNewSessionLocked() }
+
+    private suspend fun createNewSessionLocked(): String {
         val familyId = UUID.randomUUID().toString()
         seedConversationSession(familyId)
         activeConversationSessionRepository.setActiveFamilyId(familyId)
@@ -89,19 +122,30 @@ class ConversationSessionManager(
     }
 
     /**
-     * Finalizes the current session, then creates and activates a fresh one.
+     * Creates and activates a fresh session, then finalizes the previous chat in the background.
+     *
+     * The new session is activated before finalization so the New Chat action
+     * returns immediately even when the previous chat is still mid-turn or its
+     * title generation requires a model call.
      */
     suspend fun startNewSession(currentFamilyId: String?): String {
-        if (!currentFamilyId.isNullOrBlank()) {
-            finalizeConversation(
-                familyId = currentFamilyId,
-                reason = "new_chat",
-                clearActiveMarker = true,
-            )
-        } else {
-            activeConversationSessionRepository.clearActiveFamilyId()
+        val nextFamilyId = createNewSession()
+        if (!currentFamilyId.isNullOrBlank() && currentFamilyId != nextFamilyId) {
+            finalizationScope.launch {
+                try {
+                    finalizeConversation(
+                        familyId = currentFamilyId,
+                        reason = "new_chat",
+                        clearActiveMarker = false,
+                    )
+                } catch (error: CancellationException) {
+                    throw error
+                } catch (@Suppress("TooGenericExceptionCaught") error: Exception) {
+                    Log.w(TAG, "Failed to finalize conversation $currentFamilyId", error)
+                }
+            }
         }
-        return createNewSession()
+        return nextFamilyId
     }
 
     /**
@@ -146,13 +190,33 @@ class ConversationSessionManager(
         }
 
     /**
+     * Get one persisted chat message by identifier, or null when it does not exist.
+     */
+    suspend fun getMessageById(messageId: String): AgentChatMessage? =
+        withContext(ioDispatcher) {
+            messageDao.getMessageById(messageId)?.toModel()
+        }
+
+    /**
+     * Returns the best available display label for a conversation: its generated
+     * title when present, otherwise its preview text.
+     */
+    suspend fun getConversationDisplayTitle(familyId: String): String? =
+        withContext(ioDispatcher) {
+            conversationDao.getConversation(familyId)?.let { conversation ->
+                conversation.title?.takeIf { it.isNotBlank() }
+                    ?: conversation.preview.takeIf { it.isNotBlank() }
+            }
+        }
+
+    /**
      * Persist one message and refresh the conversation metadata.
      */
     suspend fun persistMessage(
         familyId: String,
         message: AgentChatMessage,
     ) {
-        ensureConversationSession(familyId)
+        ensureConversationSession(familyId, markActive = false)
         withContext(ioDispatcher) {
             database.withTransaction {
                 messageDao.insert(message.toEntity(familyId))
@@ -169,7 +233,7 @@ class ConversationSessionManager(
         messages: List<AgentChatMessage>,
     ) {
         if (messages.isEmpty()) return
-        ensureConversationSession(familyId)
+        ensureConversationSession(familyId, markActive = false)
         withContext(ioDispatcher) {
             database.withTransaction {
                 messageDao.insertAll(messages.map { message -> message.toEntity(familyId) })
@@ -186,13 +250,78 @@ class ConversationSessionManager(
         messageId: String,
         update: (AgentChatMessage) -> AgentChatMessage,
     ) {
-        ensureConversationSession(familyId)
+        ensureConversationSession(familyId, markActive = false)
         withContext(ioDispatcher) {
             val existingEntity = messageDao.getMessageById(messageId) ?: return@withContext
             database.withTransaction {
                 messageDao.insert(update(existingEntity.toModel()).toEntity(familyId))
                 syncConversationMetadataLocked(familyId)
             }
+        }
+    }
+
+    /**
+     * Fast-path persistence for streaming message text.
+     *
+     * Writes only the content column in one transaction, so streaming tokens do
+     * not trigger a full conversation read plus metadata upsert on every chunk.
+     * Metadata is synced once when the stream completes through [updateMessage].
+     *
+     * @param updates Message id to latest accumulated content.
+     */
+    suspend fun updateStreamingMessageContents(updates: Map<String, String>) {
+        if (updates.isEmpty()) return
+        withContext(ioDispatcher) {
+            database.withTransaction {
+                for ((messageId, content) in updates) {
+                    messageDao.updateStreamingContent(
+                        messageId = messageId,
+                        content = content,
+                    )
+                }
+            }
+        }
+    }
+
+    /**
+     * Ensures a conversation metadata row exists for a terminal chat and
+     * refreshes its preview and last-activity timestamp.
+     *
+     * The active family marker is left untouched unless [markActive] is true so
+     * background terminal turns cannot hijack the conversation the user is viewing.
+     */
+    suspend fun syncTerminalConversationActivity(
+        conversationId: String,
+        previewText: String,
+        lastMessageAt: Long = System.currentTimeMillis(),
+        markActive: Boolean = false,
+    ) {
+        sessionMutex.withLock {
+            val existing = withContext(ioDispatcher) { conversationDao.getConversation(conversationId) }
+            if (existing == null) {
+                seedConversationSession(conversationId)
+            }
+        }
+        withContext(ioDispatcher) {
+            database.withTransaction {
+                val current = conversationDao.getConversation(conversationId) ?: return@withTransaction
+                val cleanPreview = previewText.trim()
+                val preview =
+                    when {
+                        current.preview.isNotBlank() -> current.preview
+                        cleanPreview.isNotBlank() -> buildConversationPreview(cleanPreview)
+                        else -> current.preview
+                    }
+                conversationDao.upsert(
+                    current.copy(
+                        preview = preview,
+                        lastMessageAt = maxOf(current.lastMessageAt, lastMessageAt),
+                    ),
+                )
+            }
+        }
+        if (markActive) {
+            activeConversationSessionRepository.setActiveFamilyId(conversationId)
         }
     }
 
@@ -217,6 +346,7 @@ class ConversationSessionManager(
         conversationEngine: AgentConversationEngine,
         agents: List<Agent>,
         messages: List<AgentChatMessage>,
+        familyId: String? = null,
     ) {
         val historiesByAgent = linkedMapOf<String, MutableList<ConversationMessage>>()
         val agentsById = agents.associateBy { agent -> agent.id }
@@ -248,14 +378,28 @@ class ConversationSessionManager(
         }
 
         agents.forEach { agent ->
-            conversationEngine.replaceHistory(
-                agent = agent,
-                messages = historiesByAgent[agent.id].orEmpty(),
-            )
+            if (familyId == null) {
+                conversationEngine.replaceHistory(
+                    agent = agent,
+                    messages = historiesByAgent[agent.id].orEmpty(),
+                )
+            } else {
+                conversationEngine.replaceHistory(
+                    agent = agent,
+                    messages = historiesByAgent[agent.id].orEmpty(),
+                    conversationId = familyId,
+                )
+            }
         }
         historiesByAgent.keys
             .filter { agentId -> agentId !in agentsById }
-            .forEach(conversationEngine::clearHistory)
+            .forEach { agentId ->
+                if (familyId == null) {
+                    conversationEngine.clearHistory(agentId)
+                } else {
+                    conversationEngine.clearHistory(agentId, conversationId = familyId)
+                }
+            }
     }
 
     private suspend fun finalizeConversation(
@@ -263,39 +407,54 @@ class ConversationSessionManager(
         reason: String,
         clearActiveMarker: Boolean,
     ) {
-        ensureConversationSession(familyId)
-        val metadata = withContext(ioDispatcher) {
-            database.withTransaction {
-                syncConversationMetadataLocked(familyId)
-            }
-            conversationDao.getConversation(familyId)
-        } ?: run {
-            if (clearActiveMarker) {
-                activeConversationSessionRepository.clearActiveFamilyId()
-            }
-            return
-        }
+        val metadata =
+            sessionMutex.withLock {
+                ensureConversationSessionLocked(familyId, markActive = false)
+                val synced =
+                    withContext(ioDispatcher) {
+                        database.withTransaction {
+                            syncConversationMetadataLocked(familyId)
+                        }
+                        conversationDao.getConversation(familyId)
+                    }
+                if (clearActiveMarker) {
+                    val activeFamilyId = activeConversationSessionRepository.activeFamilyId.first()
+                    if (activeFamilyId == familyId) {
+                        activeConversationSessionRepository.clearActiveFamilyId()
+                    }
+                }
+                synced
+            } ?: return
 
         maybeGenerateTitle(metadata, reason)
+    }
 
-        if (clearActiveMarker) {
-            val activeFamilyId = activeConversationSessionRepository.activeFamilyId.first()
-            if (activeFamilyId == familyId) {
-                activeConversationSessionRepository.clearActiveFamilyId()
-            }
+    private suspend fun ensureConversationSession(
+        familyId: String,
+        markActive: Boolean = true,
+    ) {
+        sessionMutex.withLock {
+            ensureConversationSessionLocked(familyId, markActive)
         }
     }
 
-    private suspend fun ensureConversationSession(familyId: String) {
+    private suspend fun ensureConversationSessionLocked(
+        familyId: String,
+        markActive: Boolean,
+    ) {
         val existingConversation = withContext(ioDispatcher) {
             conversationDao.getConversation(familyId)
         }
         if (existingConversation != null) {
-            activeConversationSessionRepository.setActiveFamilyId(familyId)
+            if (markActive) {
+                activeConversationSessionRepository.setActiveFamilyId(familyId)
+            }
             return
         }
         seedConversationSession(familyId)
-        activeConversationSessionRepository.setActiveFamilyId(familyId)
+        if (markActive) {
+            activeConversationSessionRepository.setActiveFamilyId(familyId)
+        }
     }
 
     private suspend fun seedConversationSession(familyId: String) {
@@ -436,6 +595,9 @@ class ConversationSessionManager(
                         }.take(TITLE_MESSAGE_LIMIT)
                 }
             val fallbackTitle = fallbackTitleFor(conversation.preview)
+            if (sourceMessages.isEmpty() && conversation.preview.isBlank()) {
+                return
+            }
             val resolvedTitle =
                 runCatching {
                     if (sourceMessages.isEmpty()) {
@@ -504,6 +666,7 @@ class ConversationSessionManager(
     }
 
     private companion object {
+        private const val TAG = "ConversationSessionManager"
         private const val USER_ID = "user"
         private const val SYSTEM_ID = "system"
     }

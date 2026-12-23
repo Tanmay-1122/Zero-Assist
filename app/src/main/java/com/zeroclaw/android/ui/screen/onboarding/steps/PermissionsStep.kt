@@ -9,7 +9,6 @@ package com.zeroclaw.android.ui.screen.onboarding.steps
 import android.Manifest
 import android.content.Intent
 import android.content.pm.PackageManager
-import android.net.Uri
 import android.os.Build
 import android.provider.Settings
 import androidx.activity.compose.rememberLauncherForActivityResult
@@ -40,6 +39,7 @@ import androidx.compose.ui.unit.dp
 import androidx.core.content.ContextCompat
 import androidx.lifecycle.compose.LifecycleResumeEffect
 import com.zeroclaw.android.service.CameraBridge
+import com.zeroclaw.android.service.devicecontrol.DeviceControlAccessibilityService
 import com.zeroclaw.android.ui.component.PinEntryMode
 import com.zeroclaw.android.ui.component.PinEntrySheet
 import com.zeroclaw.android.util.BatteryOptimization
@@ -85,8 +85,8 @@ fun PermissionsStep(
             ) == PackageManager.PERMISSION_GRANTED,
         )
     }
-    var overlayGranted by rememberSaveable {
-        mutableStateOf(Settings.canDrawOverlays(context))
+    var accessibilityEnabled by rememberSaveable {
+        mutableStateOf(DeviceControlAccessibilityService.isEnabledOrConnected(context))
     }
 
     val notificationLauncher =
@@ -113,7 +113,7 @@ fun PermissionsStep(
             context,
             Manifest.permission.CAMERA,
         ) == PackageManager.PERMISSION_GRANTED
-        overlayGranted = Settings.canDrawOverlays(context)
+        accessibilityEnabled = DeviceControlAccessibilityService.isEnabledOrConnected(context)
         isExempt = BatteryOptimization.isExempt(context)
         onPauseOrDispose {}
     }
@@ -219,25 +219,26 @@ fun PermissionsStep(
         }
 
         Text(
-            text = "Display Over Other Apps",
+            text = "Accessibility Service",
             style = MaterialTheme.typography.titleSmall,
         )
         Text(
             text =
-                "Lets Zero-Assist show a live status overlay while it " +
-                    "controls the device on your behalf.",
+                "Required for Zero-Assist to read the screen and tap, " +
+                    "type, and scroll on your behalf when you ask it to " +
+                    "control the device.",
             style = MaterialTheme.typography.bodyMedium,
             color = MaterialTheme.colorScheme.onSurfaceVariant,
         )
         Spacer(modifier = Modifier.height(8.dp))
-        if (overlayGranted) {
+        if (accessibilityEnabled) {
             Row(
                 horizontalArrangement = Arrangement.spacedBy(8.dp),
                 verticalAlignment = Alignment.CenterVertically,
             ) {
                 Icon(
                     imageVector = Icons.Filled.CheckCircle,
-                    contentDescription = "Overlay permission granted",
+                    contentDescription = "Accessibility service enabled",
                     tint = MaterialTheme.colorScheme.primary,
                     modifier = Modifier.size(20.dp),
                 )
@@ -251,15 +252,12 @@ fun PermissionsStep(
             FilledTonalButton(
                 onClick = {
                     context.startActivity(
-                        Intent(
-                            Settings.ACTION_MANAGE_OVERLAY_PERMISSION,
-                            Uri.parse("package:${context.packageName}"),
-                        ),
+                        Intent(Settings.ACTION_ACCESSIBILITY_SETTINGS),
                     )
                 },
                 modifier = Modifier.fillMaxWidth(),
             ) {
-                Text("Grant Overlay Permission")
+                Text("Enable Accessibility Service")
             }
         }
 

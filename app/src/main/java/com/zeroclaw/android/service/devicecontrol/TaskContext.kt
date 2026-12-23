@@ -127,7 +127,7 @@ class TaskContext(
             appendLine("COMPLETED_STEPS_COUNT: ${completedActions.size}")
         }
         if (failedActions.isNotEmpty()) {
-            appendLine("RECENT_FAILURES: ${failedActions.takeLast(3).joinToString(", ")}")
+            appendLine("FAILED_ACTIONS: ${failedActions.takeLast(3).joinToString(", ")}")
         }
         if (stepsSinceScreenChange > 2) {
             appendLine("WARNING: Screen has not changed for $stepsSinceScreenChange steps.")

@@ -28,19 +28,41 @@ class VoiceAssistantManifestTest {
         assertFalse(manifest.contains("android:resource=\"@xml/zero_assist_voice_interaction\""))
         assertFalse(manifest.contains("android:name=\".service.ZeroAssistVoiceInteractionSessionService\""))
         assertFalse(manifest.contains("android:name=\".service.ZeroAssistRecognitionService\""))
-        assertFalse(manifest.contains("android.speech.RecognitionService"))
+        assertFalse(manifest.substringAfter("<application").contains("android.speech.RecognitionService"))
         assertFalse(manifest.contains("android:resource=\"@xml/zero_assist_recognition\""))
         assertFalse(manifest.contains("android.intent.category.HOME"))
         assertFalse(manifest.contains("android.permission.CALL_PHONE"))
         assertFalse(manifest.contains("android.intent.action.CALL"))
     }
 
-    private fun androidManifestText(): String {
+    @Test
+    fun `floating Assist is translucent with optional over-app access and speech engine discovery`() {
+        val manifest = androidManifestText()
+        assertTrue(manifest.contains("android.permission.SYSTEM_ALERT_WINDOW"))
+        assertFalse(manifest.contains("android.permission.USE_FULL_SCREEN_INTENT"))
+        val queries = manifest.substringAfter("<queries>").substringBefore("</queries>")
+        assertTrue(queries.contains("android.speech.RecognitionService"))
+        assertTrue(queries.contains("android.intent.action.TTS_SERVICE"))
+        val activity = manifest.substringAfter("android:name=\".VoiceAssistantActivity\"").substringBefore("</activity>")
+        assertTrue(activity.contains("android:windowSoftInputMode=\"adjustResize\""))
+        assertFalse(activity.contains("android:noHistory=\"true\""))
+        val theme = manifestFile().resolveSibling("res/values/themes.xml").readText()
+            .substringAfter("<style name=\"Theme.ZeroAssist.Assistant\"").substringBefore("</style>")
+        assertTrue(theme.contains("android:windowBackground"))
+        assertTrue(theme.contains("@android:color/transparent"))
+        assertTrue(theme.contains("android:windowIsTranslucent\">true"))
+        assertTrue(theme.contains("android:backgroundDimEnabled\">false"))
+        assertFalse(activity.contains("showWhenLocked"))
+    }
+
+    private fun androidManifestText(): String = manifestFile().readText()
+
+    private fun manifestFile(): File {
         val candidates =
             listOf(
                 File("src/main/AndroidManifest.xml"),
                 File("app/src/main/AndroidManifest.xml"),
             )
-        return candidates.first { it.exists() }.readText()
+        return candidates.first { it.exists() }
     }
 }

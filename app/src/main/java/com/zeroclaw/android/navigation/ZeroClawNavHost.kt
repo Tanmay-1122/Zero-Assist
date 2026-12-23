@@ -17,6 +17,7 @@ import androidx.lifecycle.ViewModel
 import androidx.lifecycle.ViewModelProvider
 import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.getValue
+import com.zeroclaw.android.util.LocalPowerSaveMode
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
 import androidx.compose.runtime.rememberCoroutineScope
@@ -46,6 +47,8 @@ import com.zeroclaw.android.ui.screen.hub.ConnectionsHubScreen
 import com.zeroclaw.android.ui.screen.plugins.PluginDetailScreen
 import com.zeroclaw.android.ui.screen.plugins.PluginsViewModel
 import com.zeroclaw.android.ui.screen.plugins.SkillsViewModel
+import com.zeroclaw.android.ui.screen.routines.RoutineEditorScreen
+import com.zeroclaw.android.ui.screen.routines.RoutinesScreen
 import com.zeroclaw.android.ui.screen.settings.AboutScreen
 import com.zeroclaw.android.ui.screen.settings.AutonomyScreen
 import com.zeroclaw.android.ui.screen.settings.BatterySettingsScreen
@@ -122,12 +125,18 @@ fun ZeroAssistNavHost(
                         action = ZeroAssistDaemonService.ACTION_STOP
                     }
                 context.startService(stopIntent)
-                app.terminalEntryRepository.clear()
                 navController.navigate(DashboardRoute) {
                     popUpTo(navController.graph.startDestinationId) { inclusive = false }
                     launchSingleTop = true
                 }
                 restartScope.launch {
+                    // Clear only the active conversation; other conversations
+                    // keep their persisted terminal scrollback.
+                    val activeConversationId =
+                        runCatching { app.conversationSessionManager.ensureActiveConversation() }.getOrNull()
+                    if (!activeConversationId.isNullOrBlank()) {
+                        app.terminalEntryRepository.clearConversation(activeConversationId)
+                    }
                     app.daemonBridge.serviceState.first {
                         it == ServiceState.STOPPED || it == ServiceState.ERROR
                     }
@@ -140,27 +149,46 @@ fun ZeroAssistNavHost(
             }
         }
 
+    // Screen transitions are skipped in power-save mode so navigation stays
+    // responsive on low-end and battery-constrained devices.
+    val isPowerSave = LocalPowerSaveMode.current
     NavHost(
         navController = navController,
         startDestination = startDestination,
         modifier = modifier,
         enterTransition = {
-            fadeIn(animationSpec = tween(300)) + androidx.compose.animation.slideInHorizontally(
-                initialOffsetX = { it / 20 },
-                animationSpec = tween(300, easing = androidx.compose.animation.core.FastOutSlowInEasing),
-            )
+            if (isPowerSave) {
+                androidx.compose.animation.EnterTransition.None
+            } else {
+                fadeIn(animationSpec = tween(300)) + androidx.compose.animation.slideInHorizontally(
+                    initialOffsetX = { it / 20 },
+                    animationSpec = tween(300, easing = androidx.compose.animation.core.FastOutSlowInEasing),
+                )
+            }
         },
         exitTransition = {
-            fadeOut(animationSpec = tween(200))
+            if (isPowerSave) {
+                androidx.compose.animation.ExitTransition.None
+            } else {
+                fadeOut(animationSpec = tween(200))
+            }
         },
         popEnterTransition = {
-            fadeIn(animationSpec = tween(300)) + androidx.compose.animation.slideInHorizontally(
-                initialOffsetX = { -it / 20 },
-                animationSpec = tween(300, easing = androidx.compose.animation.core.FastOutSlowInEasing),
-            )
+            if (isPowerSave) {
+                androidx.compose.animation.EnterTransition.None
+            } else {
+                fadeIn(animationSpec = tween(300)) + androidx.compose.animation.slideInHorizontally(
+                    initialOffsetX = { -it / 20 },
+                    animationSpec = tween(300, easing = androidx.compose.animation.core.FastOutSlowInEasing),
+                )
+            }
         },
         popExitTransition = {
-            fadeOut(animationSpec = tween(200))
+            if (isPowerSave) {
+                androidx.compose.animation.ExitTransition.None
+            } else {
+                fadeOut(animationSpec = tween(200))
+            }
         },
     ) {
         composable<DashboardRoute> {
@@ -170,12 +198,6 @@ fun ZeroAssistNavHost(
                 onNavigateToHub = { index -> navController.navigate(ConnectionsHubRoute(tabIndex = index)) },
                 restartRequired = restartRequired,
                 onRestartDaemon = onRestartDaemon,
-            )
-        }
-
-        composable<WebDashboardRoute> {
-            com.zeroclaw.android.ui.screen.webdashboard.WebDashboardScreen(
-                onBack = { navController.popBackStack() },
             )
         }
 
@@ -242,10 +264,10 @@ fun ZeroAssistNavHost(
                 highlightedAgentId = route.highlightedAgentId,
                 initialInput = route.initialInput,
                 onNavigateBack = { navController.popBackStack() },
-                onOpenConversation = { conversationId ->
-                    navController.navigate(AgentGroupChatRoute(familyId = conversationId))
-                },
                 onNavigateToSettings = { navController.navigate(SettingsRoute) },
+                onOpenProposalEditor = { proposalId ->
+                    navController.navigate(RoutineEditorRoute(proposalId = proposalId))
+                },
             )
         }
 
@@ -264,10 +286,10 @@ fun ZeroAssistNavHost(
             TerminalScreen(
                 edgeMargin = edgeMargin,
                 initialInput = route.initialInput,
-                onOpenConversation = { conversationId ->
-                    navController.navigate(AgentGroupChatRoute(familyId = conversationId))
-                },
                 onOpenSettings = { navController.navigate(SettingsRoute) },
+                onOpenProposalEditor = { proposalId ->
+                    navController.navigate(RoutineEditorRoute(proposalId = proposalId))
+                },
             )
         }
 
@@ -373,6 +395,7 @@ fun ZeroAssistNavHost(
                 onSaved = { navController.popBackStack() },
                 onNavigateToQrScanner = { navController.navigate(QrScannerRoute) },
                 edgeMargin = edgeMargin,
+                initialProviderId = route.providerId,
                 scannedApiKey = scannedKey,
                 onScannedApiKeyConsumed = { scannedTokenHolder.consume() },
             )
@@ -547,6 +570,26 @@ fun ZeroAssistNavHost(
                 onBack = { navController.popBackStack() },
             )
         }
+
+        composable<RoutinesRoute> {
+            RoutinesScreen(
+                onNavigateToEditor = { routineId ->
+                    navController.navigate(RoutineEditorRoute(routineId = routineId))
+                },
+                edgeMargin = edgeMargin,
+            )
+        }
+
+        composable<RoutineEditorRoute> { backStackEntry ->
+            val route = backStackEntry.toRoute<RoutineEditorRoute>()
+            RoutineEditorScreen(
+                routineId = route.routineId,
+                proposalId = route.proposalId,
+                onSaved = { navController.popBackStack() },
+                onBack = { navController.popBackStack() },
+                edgeMargin = edgeMargin,
+            )
+        }
     }
 }
 
@@ -612,6 +655,7 @@ private fun settingsNavRouteFor(action: SettingsNavAction): Any = when (action) 
     SettingsNavAction.SpotifyAccount -> SpotifyAccountRoute
     SettingsNavAction.SkillPermissions -> SkillPermissionsRoute
     SettingsNavAction.LiteRTModels -> LiteRTModelsRoute
+    SettingsNavAction.Routines -> RoutinesRoute
 }
 
 @Composable
@@ -634,6 +678,10 @@ private fun ApiKeysRouteContent(
     val onDeviceSelectedScope = rememberCoroutineScope()
     ApiKeysScreen(
         onNavigateToDetail = { keyId -> navController.navigate(ApiKeyDetailRoute(keyId = keyId)) },
+        onNavigateToAddKeyForProvider = { providerId ->
+            navController.navigate(ApiKeyDetailRoute(providerId = providerId))
+        },
+        onSetActiveKey = apiKeysViewModel::setActiveKey,
         onRequestBiometric = { keyId ->
             pendingRevealKeyId = keyId
             if (settings.pinHash.isEmpty()) showPinSetupForReveal = true

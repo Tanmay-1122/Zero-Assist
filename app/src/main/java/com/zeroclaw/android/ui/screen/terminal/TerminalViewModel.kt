@@ -22,6 +22,7 @@ import androidx.lifecycle.viewModelScope
 import com.zeroclaw.android.ZeroClawApplication
 import com.zeroclaw.android.data.ProviderRegistry
 import com.zeroclaw.android.data.model.CanvasFrame
+import com.zeroclaw.android.model.Agent
 import com.zeroclaw.android.model.AppSettings
 import com.zeroclaw.android.model.BackgroundProcessState
 import com.zeroclaw.android.model.LogSeverity
@@ -39,11 +40,19 @@ import com.zeroclaw.android.media.NativeImageSearch
 import com.zeroclaw.android.service.BackgroundProcessLogger
 import com.zeroclaw.android.service.ConversationSeedMessage
 import com.zeroclaw.android.model.McpServerEntry
+import com.zeroclaw.android.routine.RoutineProposal
 import com.zeroclaw.android.service.ConfigTomlBuilder
 import kotlinx.serialization.json.Json
 import com.zeroclaw.android.service.ConversationSessionBridge
+import com.zeroclaw.android.service.askuser.AskUserCoordinator
+import com.zeroclaw.android.service.askuser.AskUserScope
+import com.zeroclaw.android.service.askuser.AskUserSurface
+import com.zeroclaw.android.service.askuser.PendingUserQuestion
 import com.zeroclaw.android.service.ConversationSessionListener
+import com.zeroclaw.android.service.VoicePromptController
+import com.zeroclaw.android.service.VoicePromptState
 import com.zeroclaw.android.service.ZeroClawDaemonService
+import com.zeroclaw.android.service.routine.RoutineChatScope
 import com.zeroclaw.android.service.termux.TermuxBootstrapAvailability
 import com.zeroclaw.android.service.termux.TermuxBootstrapLaunchResult
 import com.zeroclaw.android.service.termux.TermuxBootstrapLaunchStatus
@@ -64,10 +73,13 @@ import com.zeroclaw.android.service.getBackgroundProcessLogger
 import com.zeroclaw.android.service.InferenceMessage
 import com.zeroclaw.android.service.EngineState
 import com.zeroclaw.android.service.SettingsBackedOfflineMemoryContextProvider
+import com.zeroclaw.android.ui.component.CustomAnswerModeController
+import com.zeroclaw.android.util.ChatImageStore
 import com.zeroclaw.android.util.ErrorSanitizer
 import com.zeroclaw.android.util.ImageProcessor
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.ExperimentalCoroutinesApi
 import kotlinx.coroutines.Job
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.flow.MutableStateFlow
@@ -75,8 +87,13 @@ import kotlinx.coroutines.flow.SharingStarted
 import kotlinx.coroutines.flow.StateFlow
 import kotlinx.coroutines.flow.asStateFlow
 import kotlinx.coroutines.flow.combine
+import kotlinx.coroutines.flow.distinctUntilChanged
+import kotlinx.coroutines.flow.filterNotNull
 import kotlinx.coroutines.flow.first
 import kotlinx.coroutines.flow.collect
+import kotlinx.coroutines.flow.flatMapLatest
+import kotlinx.coroutines.flow.flowOf
+import kotlinx.coroutines.flow.map
 import kotlinx.coroutines.flow.receiveAsFlow
 import kotlinx.coroutines.flow.stateIn
 import kotlinx.coroutines.flow.update
@@ -112,12 +129,48 @@ class TerminalViewModel(
             settingsRepository = app.settingsRepository,
             memoryBridge = app.memoryBridge,
         )
-    private val repository = app.terminalEntryRepository
+    private val terminalRepository = app.terminalEntryRepository
     private val logRepository = app.logRepository
     private val settingsRepository = app.settingsRepository
     private val agentRepository = app.agentRepository
     private val apiKeyRepository = app.apiKeyRepository
     private val sessionBridge = ConversationSessionBridge()
+    private val proposalRepository = app.routineProposalRepository
+    private val proposalManager = app.routineProposalManager
+    private val conversationSessionManager = app.conversationSessionManager
+    private val chatConversationCoordinator = app.chatConversationCoordinator
+
+    private val _processingProposalIds = MutableStateFlow<Set<String>>(emptySet())
+    /** Routine proposal ids with an in-flight confirm or dismiss operation. */
+    val processingProposalIds: StateFlow<Set<String>> = _processingProposalIds.asStateFlow()
+
+    /** Persisted routine proposals owned by the terminal chat scope. */
+    val proposals: StateFlow<List<RoutineProposal>> =
+        proposalRepository
+            .observeForScope(RoutineChatScope.TERMINAL_SCOPE)
+            .stateIn(
+                viewModelScope,
+                SharingStarted.WhileSubscribed(STOP_TIMEOUT_MS),
+                emptyList(),
+            )
+
+    /** Current global proactive routines master switch state. */
+    val proactiveRoutinesEnabled: StateFlow<Boolean> =
+        settingsRepository.settings
+            .map { it.proactiveRoutinesEnabled }
+            .stateIn(
+                viewModelScope,
+                SharingStarted.WhileSubscribed(STOP_TIMEOUT_MS),
+                false,
+            )
+
+    /** All agents available for resolving routine proposal targets. */
+    val allAgents: StateFlow<List<Agent>> =
+        agentRepository.agents.stateIn(
+            viewModelScope,
+            SharingStarted.WhileSubscribed(STOP_TIMEOUT_MS),
+            emptyList(),
+        )
 
     private val cachedSettings: StateFlow<AppSettings> =
         settingsRepository.settings
@@ -126,7 +179,11 @@ class TerminalViewModel(
     private val loadingState = MutableStateFlow(false)
     private val pendingImagesState = MutableStateFlow<List<ProcessedImage>>(emptyList())
     private val processingImagesState = MutableStateFlow(false)
-    private val _streamingState = MutableStateFlow(StreamingState.idle())
+    private val _conversationId = MutableStateFlow<String?>(null)
+    /** Conversation ID currently bound to the terminal UI. */
+    val conversationId: StateFlow<String?> = _conversationId.asStateFlow()
+    private val streamingStates = MutableStateFlow<Map<String, StreamingState>>(emptyMap())
+    private val seededConversations = java.util.Collections.synchronizedSet(mutableSetOf<String>())
     /**
      * Monotonically increasing turn identifier. Bumped at the start of every
      * agent turn; each [KotlinSessionListener] captures the value current at
@@ -138,6 +195,9 @@ class TerminalViewModel(
      * already rendered.
      */
     private val turnGeneration = java.util.concurrent.atomic.AtomicLong(0L)
+    /** Latest turn generation per conversation so background turns keep their own state. */
+    private val conversationTurnGenerations =
+        java.util.concurrent.ConcurrentHashMap<String, Long>()
     /** Watchdog job that force-resolves a turn if no terminal callback arrives in time. */
     private var turnWatchdogJob: Job? = null
     private val _history = MutableStateFlow<List<String>>(emptyList())
@@ -159,16 +219,27 @@ class TerminalViewModel(
     private val agentTurnMutex = Mutex()
     private val sessionLifecycleMutex = Mutex()
     private var sessionIsActive = false
+    private var sessionConversationId: String? = null
     private var pendingSessionDestroyAfterDaemonRestart = false
     private var pendingCameraPrompt: String = ""
+    private var pendingCameraConversationId: String? = null
     private var pendingScreenPrompt: String = ""
+    private var pendingScreenConversationId: String? = null
+    private var pendingTermuxApprovalConversationId: String? = null
     /** Tracks recipient/app from a bodyless message request so the next input can complete it. */
     private var pendingMessageContext: PendingMessageContext? = null
 
     /** Observable terminal state combining persisted entries with transient UI state. */
+    @OptIn(ExperimentalCoroutinesApi::class)
     val state: StateFlow<TerminalState> =
         combine(
-            repository.entries,
+            _conversationId.flatMapLatest { conversationId ->
+                if (conversationId == null) {
+                    flowOf(emptyList())
+                } else {
+                    terminalRepository.observeEntries(conversationId)
+                }
+            },
             loadingState,
             pendingImagesState,
             processingImagesState,
@@ -189,8 +260,42 @@ class TerminalViewModel(
     /** Current position in the input history, or -1 when not navigating. */
     val historyIndex: StateFlow<Int> = _historyIndex.asStateFlow()
 
-    /** Observable streaming state for the live agent session. */
-    val streamingState: StateFlow<StreamingState> = _streamingState.asStateFlow()
+    /** Observable streaming state for the currently visible conversation. */
+    val streamingState: StateFlow<StreamingState> =
+        combine(_conversationId, streamingStates) { conversationId, states ->
+            conversationId?.let(states::get) ?: StreamingState.idle()
+        }.stateIn(viewModelScope, SharingStarted.WhileSubscribed(STOP_TIMEOUT_MS), StreamingState.idle())
+
+    private fun streamingStateFor(conversationId: String?): StreamingState =
+        conversationId?.let(streamingStates.value::get) ?: StreamingState.idle()
+
+    private fun setStreamingState(
+        conversationId: String?,
+        state: StreamingState,
+    ) {
+        val id = conversationId ?: return
+        streamingStates.update { states -> states + (id to state) }
+    }
+
+    private fun updateStreamingState(
+        conversationId: String?,
+        transform: (StreamingState) -> StreamingState,
+    ) {
+        val id = conversationId ?: return
+        streamingStates.update { states ->
+            val current = states[id] ?: StreamingState.idle()
+            states + (id to transform(current))
+        }
+    }
+
+    /** Tracks when the terminal composer is answering a delegated free-text question. */
+    val customAnswerMode = CustomAnswerModeController()
+
+    /** Interactive question from the agent awaiting an answer on the Terminal surface. */
+    val pendingQuestion: StateFlow<PendingUserQuestion?> =
+        AskUserCoordinator.pending
+            .map { pending -> pending?.takeIf { it.surface == AskUserSurface.TERMINAL } }
+            .stateIn(viewModelScope, SharingStarted.WhileSubscribed(STOP_TIMEOUT_MS), null)
 
     /** True when the native agent session is active and ready. */
     val isSessionReady: StateFlow<Boolean> = _isSessionReady.asStateFlow()
@@ -200,6 +305,17 @@ class TerminalViewModel(
 
     /** One-shot request for the UI to launch the screen capture consent flow. */
     val screenCaptureRequest: StateFlow<OnDeviceCaptureRequest?> = _screenCaptureRequest.asStateFlow()
+
+    private val voicePromptController =
+        VoicePromptController(
+            recognizer = app.localSpeechRecognizer,
+            scope = viewModelScope,
+            canAutoSubmit = ::canAutoSubmitVoicePrompt,
+            onAutoSubmit = ::submitInput,
+        )
+
+    /** Observable state for in-app voice dictation in the prompt input bar. */
+    val voicePromptState: StateFlow<VoicePromptState> = voicePromptController.state
 
     private val _canvasPanelOpen = MutableStateFlow(false)
     val canvasPanelOpen: StateFlow<Boolean> = _canvasPanelOpen.asStateFlow()
@@ -215,11 +331,159 @@ class TerminalViewModel(
         _activeCanvasId.value = canvasId
     }
 
+    /**
+     * Starts dictating the prompt field with the shared speech recognizer.
+     *
+     * @param baseText Existing draft text to preserve before the spoken transcript.
+     */
+    fun startVoicePrompt(baseText: String = "") {
+        voicePromptController.start(baseText)
+    }
+
+    /** Asks the recognizer to finish dictating and deliver a final transcript. */
+    fun finishVoicePrompt() {
+        voicePromptController.finish()
+    }
+
+    /** Cancels dictation and restores the pre-dictation draft. */
+    fun cancelVoicePrompt() {
+        voicePromptController.cancel()
+    }
+
+    /** Stops dictation and resets state without emitting a completion. */
+    fun abortVoicePrompt() {
+        voicePromptController.abort()
+    }
+
+    /** Clears the last consumed voice completion once the input field applied it. */
+    fun consumeVoicePromptCompletion(completionId: Long) {
+        voicePromptController.consumeCompletion(completionId)
+    }
+
+    /** Clears the transient voice input error once it has been shown. */
+    fun dismissVoicePromptError() {
+        voicePromptController.dismissError()
+    }
+
+    private fun canAutoSubmitVoicePrompt(): Boolean =
+        !loadingState.value && !isAgentTurnActive()
+
+    private fun isAgentTurnActive(): Boolean {
+        val phase = streamingStateFor(_conversationId.value).phase
+        return phase != StreamingPhase.IDLE &&
+            phase != StreamingPhase.COMPLETE &&
+            phase != StreamingPhase.CANCELLED &&
+            phase != StreamingPhase.ERROR
+    }
+
     init {
-        addWelcomeMessage()
         observeDaemonRestarts()
         observeRefreshCommands()
         observeVoiceTaskRequests()
+        viewModelScope.launch {
+            app.activeConversationSessionRepository.activeFamilyId
+                .filterNotNull()
+                .distinctUntilChanged()
+                .collect { conversationId ->
+                    if (conversationId.isNotBlank() && _conversationId.value != conversationId) {
+                        bindConversation(conversationId)
+                    }
+                }
+        }
+        viewModelScope.launch {
+            ensureConversationBound()
+        }
+    }
+
+    /**
+     * Switches the terminal to display and append into [conversationId].
+     *
+     * Existing in-flight turns keep writing to the conversation they started in.
+     */
+    fun bindConversation(conversationId: String) {
+        if (conversationId.isBlank() || _conversationId.value == conversationId) return
+        _conversationId.value = conversationId
+        loadingState.value = false
+        pendingImagesState.value = emptyList()
+        processingImagesState.value = false
+        pendingTermuxApprovalState.value = null
+        pendingTermuxApprovalConversationId = null
+        pendingMessageContext = null
+        customAnswerMode.clear()
+        seedWelcomeMessageIfNeeded(conversationId)
+    }
+
+    private fun activeConversationId(): String? =
+        _conversationId.value?.takeIf { it.isNotBlank() }
+
+    private suspend fun ensureConversationBound() {
+        if (_conversationId.value != null) return
+        val activeConversationId = conversationSessionManager.ensureActiveConversation()
+        bindConversation(activeConversationId)
+    }
+
+    private suspend fun appendEntry(
+        content: String,
+        entryType: String,
+        imageUris: List<String> = emptyList(),
+        conversationId: String? = activeConversationId(),
+    ): TerminalEntry =
+        appendTerminalEntry(
+            content = content,
+            entryType = entryType,
+            imageUris = imageUris,
+            conversationId = conversationId,
+        )
+
+    private suspend fun appendTerminalEntry(
+        content: String,
+        entryType: String,
+        imageUris: List<String> = emptyList(),
+        conversationId: String? = activeConversationId(),
+    ): TerminalEntry {
+        val entry =
+            terminalRepository.append(
+                content = content,
+                entryType = entryType,
+                imageUris = imageUris,
+                conversationId = conversationId,
+            )
+        if (
+            conversationId != null &&
+            content.isNotBlank() &&
+            entryType != ENTRY_TYPE_SYSTEM &&
+            entryType != ENTRY_TYPE_ERROR
+        ) {
+            runCatching {
+                conversationSessionManager.syncTerminalConversationActivity(
+                    conversationId = conversationId,
+                    previewText = content,
+                )
+            }.onFailure { error ->
+                logRepository.append(
+                    LogSeverity.WARN,
+                    TAG,
+                    "Failed to update conversation preview: ${error.message}",
+                )
+            }
+        }
+        return entry
+    }
+
+    private suspend fun notifyTurnFinished(
+        conversationId: String?,
+        output: String,
+    ) {
+        val id = conversationId?.takeIf { it.isNotBlank() } ?: return
+        val title =
+            runCatching {
+                conversationSessionManager.getConversationDisplayTitle(id)
+            }.getOrNull()
+        chatConversationCoordinator.notifyTurnCompleted(
+            conversationId = id,
+            title = title,
+            output = output,
+        )
     }
 
 
@@ -229,9 +493,11 @@ class TerminalViewModel(
     @Suppress("TooGenericExceptionCaught")
     override fun onCleared() {
         super.onCleared()
+        runCatching { voicePromptController.abort() }
         try {
             sessionBridge.destroy()
             sessionIsActive = false
+            sessionConversationId = null
             pendingSessionDestroyAfterDaemonRestart = false
             _isSessionReady.value = false
         } catch (e: Exception) {
@@ -286,6 +552,7 @@ class TerminalViewModel(
         sessionLifecycleMutex.withLock {
             if (!pendingSessionDestroyAfterDaemonRestart) return@withLock
             pendingSessionDestroyAfterDaemonRestart = false
+            sessionConversationId = null
             shouldDestroy = true
         }
 
@@ -382,21 +649,26 @@ class TerminalViewModel(
         when (tool) {
             OnDeviceTool.CAMERA_CAPTURE -> {
                 pendingCameraPrompt = trimmedDraft
+                pendingCameraConversationId = activeConversationId()
                 _cameraCaptureRequest.value = OnDeviceCaptureRequest(prompt = trimmedDraft)
             }
 
             OnDeviceTool.SCREEN_CAPTURE -> {
                 pendingScreenPrompt = trimmedDraft
+                pendingScreenConversationId = activeConversationId()
                 _screenCaptureRequest.value = OnDeviceCaptureRequest(prompt = trimmedDraft)
             }
 
             else -> {
+                val conversationId = activeConversationId()
+                val images = pendingImagesState.value
                 viewModelScope.launch {
                     executeOnDeviceTool(
                         tool = tool,
                         prompt = trimmedDraft,
-                        images = pendingImagesState.value,
+                        images = images,
                         displayInput = trimmedDraft,
+                        conversationId = conversationId,
                     )
                 }
             }
@@ -406,6 +678,7 @@ class TerminalViewModel(
     fun dismissCameraCaptureRequest() {
         _cameraCaptureRequest.value = null
         pendingCameraPrompt = ""
+        pendingCameraConversationId = null
     }
 
     fun consumeScreenCaptureRequest() {
@@ -414,14 +687,18 @@ class TerminalViewModel(
 
     fun onCameraImageCaptured(image: ProcessedImage) {
         _cameraCaptureRequest.value = null
+        val conversationId = pendingCameraConversationId ?: activeConversationId()
+        val prompt = pendingCameraPrompt
+        pendingCameraPrompt = ""
+        pendingCameraConversationId = null
         viewModelScope.launch {
             executeOnDeviceTool(
                 tool = OnDeviceTool.DESCRIBE_IMAGE,
-                prompt = pendingCameraPrompt,
+                prompt = prompt,
                 images = listOf(image),
-                displayInput = pendingCameraPrompt.ifBlank { "Describe captured image" },
+                displayInput = prompt.ifBlank { "Describe captured image" },
+                conversationId = conversationId,
             )
-            pendingCameraPrompt = ""
         }
     }
 
@@ -430,41 +707,48 @@ class TerminalViewModel(
         data: Intent?,
     ) {
         app.screenCaptureBridge.handlePermissionResult(resultCode, data)
+        val conversationId = pendingScreenConversationId ?: activeConversationId()
+        val prompt = pendingScreenPrompt
+        pendingScreenPrompt = ""
+        pendingScreenConversationId = null
         viewModelScope.launch {
+            val targetConversationId =
+                conversationId ?: conversationSessionManager.ensureActiveConversation()
             val captureResult =
                 app.screenCaptureBridge.captureScreen(app)
             captureResult.fold(
                 onSuccess = { captured ->
                     executeOnDeviceTool(
                         tool = OnDeviceTool.DESCRIBE_IMAGE,
-                        prompt = pendingScreenPrompt,
+                        prompt = prompt,
                         images = listOf(captured),
-                        displayInput = pendingScreenPrompt.ifBlank { "Describe current screen" },
+                        displayInput = prompt.ifBlank { "Describe current screen" },
+                        conversationId = targetConversationId,
                     )
                 },
                 onFailure = { error ->
-                    repository.append(
+                    appendTerminalEntry(
                         content = "Screen capture failed: ${error.message ?: "Unknown error"}",
                         entryType = ENTRY_TYPE_ERROR,
+                        conversationId = targetConversationId,
                     )
                 },
             )
-            pendingScreenPrompt = ""
         }
     }
 
     private fun executeChatMessage(
         displayText: String,
     ) {
+        val conversationId = activeConversationId()
         val images = pendingImagesState.value
         pendingImagesState.value = emptyList()
 
-        val inputImageUris = images.map { it.originalUri }
         viewModelScope.launch {
             executeChatMessageInternal(
                 displayText = displayText,
                 images = images,
-                inputImageUris = inputImageUris,
+                conversationId = conversationId,
             )
         }
     }
@@ -472,27 +756,37 @@ class TerminalViewModel(
     private suspend fun executeChatMessageInternal(
         displayText: String,
         images: List<ProcessedImage>,
-        inputImageUris: List<String>,
+        conversationId: String? = activeConversationId(),
     ) {
-        repository.append(
+        val targetConversationId =
+            conversationId ?: conversationSessionManager.ensureActiveConversation()
+        val inputImageUris = ChatImageStore.saveAll(app, images).map { it.uri }
+        appendTerminalEntry(
             content = displayText,
             entryType = ENTRY_TYPE_INPUT,
             imageUris = inputImageUris,
+            conversationId = targetConversationId,
         )
 
         pendingMessageContext = null
 
         if (!isChatProviderConfigured()) {
-            repository.append(
+            appendTerminalEntry(
                 content = NO_PROVIDER_WARNING,
                 entryType = ENTRY_TYPE_SYSTEM,
+                conversationId = targetConversationId,
             )
             return
         }
 
+        val modelMessage =
+            displayText.ifBlank {
+                if (images.isNotEmpty()) DEFAULT_IMAGE_PROMPT else displayText
+            }
         executeAgentTurnInternal(
-            message = displayText,
+            message = modelMessage,
             images = images,
+            conversationId = targetConversationId,
         )
     }
 
@@ -584,9 +878,16 @@ class TerminalViewModel(
         displayText: String,
         expression: String,
     ) {
+        val conversationId = activeConversationId()
         loadingState.value = true
         viewModelScope.launch {
-            repository.append(content = displayText, entryType = ENTRY_TYPE_INPUT)
+            val targetConversationId =
+                conversationId ?: conversationSessionManager.ensureActiveConversation()
+            appendEntry(
+                content = displayText,
+                entryType = ENTRY_TYPE_INPUT,
+                conversationId = targetConversationId,
+            )
 
             try {
                 val rawResult =
@@ -603,14 +904,22 @@ class TerminalViewModel(
                         rawResult.trim().ifBlank { EMPTY_RESPONSE_FALLBACK }
                     }
 
-                repository.append(content = displayResult, entryType = ENTRY_TYPE_RESPONSE)
+                appendEntry(
+                    content = displayResult,
+                    entryType = ENTRY_TYPE_RESPONSE,
+                    conversationId = targetConversationId,
+                )
 
                 handleBindResult(displayResult)
                 emitRefreshIfNeeded(expression)
             } catch (e: Exception) {
                 val sanitized = ErrorSanitizer.sanitizeForUi(e)
                 logRepository.append(LogSeverity.ERROR, TAG, "REPL eval failed: $sanitized")
-                repository.append(content = sanitized, entryType = ENTRY_TYPE_ERROR)
+                appendTerminalEntry(
+                    content = sanitized,
+                    entryType = ENTRY_TYPE_ERROR,
+                    conversationId = targetConversationId,
+                )
             } finally {
                 loadingState.value = false
             }
@@ -637,11 +946,13 @@ class TerminalViewModel(
     private fun executeAgentTurn(
         message: String,
         images: List<ProcessedImage> = emptyList(),
+        conversationId: String? = activeConversationId(),
     ) {
         viewModelScope.launch {
             executeAgentTurnInternal(
                 message = message,
                 images = images,
+                conversationId = conversationId,
             )
         }
     }
@@ -650,11 +961,21 @@ class TerminalViewModel(
     private suspend fun executeAgentTurnInternal(
         message: String,
         images: List<ProcessedImage> = emptyList(),
+        conversationId: String? = activeConversationId(),
     ) {
         agentTurnMutex.withLock {
+            val targetConversationId =
+                conversationId?.takeIf { it.isNotBlank() }
+                    ?: _conversationId.value?.takeIf { it.isNotBlank() }
+                    ?: run {
+                        ensureConversationBound()
+                        _conversationId.value
+                    }
+                    ?: return@withLock
             val myGeneration = turnGeneration.incrementAndGet()
-            _streamingState.update { StreamingState(phase = StreamingPhase.THINKING) }
-            startTurnWatchdog(myGeneration)
+            conversationTurnGenerations[targetConversationId] = myGeneration
+            setStreamingState(targetConversationId, StreamingState(phase = StreamingPhase.THINKING))
+            startTurnWatchdog(myGeneration, targetConversationId)
 
             val logger = getBackgroundProcessLogger()
             val processId = logger.logOperation(
@@ -668,20 +989,26 @@ class TerminalViewModel(
                     sendAgentTurnWithRetry(
                         message = message,
                         images = images,
-                        listener = KotlinSessionListener(myGeneration),
+                        listener = KotlinSessionListener(myGeneration, targetConversationId),
+                        conversationId = targetConversationId,
                     )
                 }
                 logger.completeProcess(processId)
             } catch (e: Exception) {
                 val sanitized = ErrorSanitizer.sanitizeForUi(e)
                 logger.failProcess(processId, e.message ?: "Unknown error")
-                if (myGeneration == turnGeneration.get()) {
-                    _streamingState.update {
+                if (conversationTurnGenerations[targetConversationId] == myGeneration) {
+                    updateStreamingState(targetConversationId) {
                         StreamingState(phase = StreamingPhase.ERROR, errorMessage = sanitized)
                     }
                 }
                 logRepository.append(LogSeverity.ERROR, TAG, "Agent turn failed: $sanitized")
-                repository.append(content = sanitized, entryType = ENTRY_TYPE_ERROR)
+                appendEntry(
+                    content = sanitized,
+                    entryType = ENTRY_TYPE_ERROR,
+                    conversationId = targetConversationId,
+                )
+                notifyTurnFinished(targetConversationId, sanitized)
             } finally {
                 stopTurnWatchdog()
             }
@@ -697,25 +1024,108 @@ class TerminalViewModel(
      * the native side leaves the "Responding..." card visible forever with
      * no way for the user to recover short of restarting the app.
      */
-    private fun startTurnWatchdog(generation: Long) {
+    @Suppress("UnusedPrivateMember")
+    private fun startTurnWatchdog(
+        generation: Long,
+        conversationId: String,
+    ) {
         turnWatchdogJob?.cancel()
         turnWatchdogJob = viewModelScope.launch {
-            delay(TURN_WATCHDOG_TIMEOUT_MS)
-            if (generation != turnGeneration.get()) return@launch
-            if (!_streamingState.value.phase.isActive) return@launch
+            var remainingMs = TURN_WATCHDOG_TIMEOUT_MS
+            while (remainingMs > 0L) {
+                if (conversationTurnGenerations[conversationId] != generation) return@launch
+                if (!streamingStateFor(conversationId).phase.isActive) return@launch
+                val question =
+                    AskUserCoordinator.pending.value
+                        ?.takeIf { it.surface == AskUserSurface.TERMINAL }
+                if (question != null) {
+                    // The turn is legitimately waiting for the user to answer
+                    // the ask_user card. Pause the watchdog until the card is
+                    // resolved (answered, skipped, cancelled, or timed out),
+                    // then restore the full budget for the rest of the turn.
+                    AskUserCoordinator.pending.first { it == null || it.id != question.id }
+                    remainingMs = TURN_WATCHDOG_TIMEOUT_MS
+                    continue
+                }
+                val slice = minOf(remainingMs, TURN_WATCHDOG_TICK_MS)
+                delay(slice)
+                remainingMs -= slice
+            }
+            if (conversationTurnGenerations[conversationId] != generation) return@launch
+            if (!streamingStateFor(conversationId).phase.isActive) return@launch
             logRepository.append(
                 LogSeverity.WARN,
                 TAG,
                 "Agent turn $generation exceeded ${TURN_WATCHDOG_TIMEOUT_MS}ms with no terminal " +
                     "callback; force-resolving so the UI does not stay stuck.",
             )
-            _streamingState.update {
+            updateStreamingState(conversationId) {
                 StreamingState(
                     phase = StreamingPhase.ERROR,
                     errorMessage = "This request took too long and did not respond. " +
                         "It may still finish in the background \u2014 try again if needed.",
                 )
             }
+        }
+    }
+
+    /**
+     * Answers the pending Terminal question by choosing one of its options
+     * and records the exchange in terminal history.
+     */
+    fun submitQuestionOption(
+        questionId: String,
+        optionIndex: Int,
+    ) {
+        val question = AskUserCoordinator.pending.value ?: return
+        val option = question.options.getOrNull(optionIndex) ?: return
+        if (!AskUserCoordinator.submitOption(questionId, optionIndex)) return
+        customAnswerMode.clearIfMatches(questionId)
+        recordAnsweredQuestion(question, option.label, activeConversationId())
+    }
+
+    /**
+     * Answers the pending Terminal question with free-form text typed by the
+     * user and records the exchange in terminal history.
+     */
+    fun submitQuestionCustom(
+        questionId: String,
+        text: String,
+    ) {
+        val question = AskUserCoordinator.pending.value ?: return
+        val answer = text.trim()
+        if (answer.isEmpty()) return
+        if (!AskUserCoordinator.submitCustom(questionId, answer)) return
+        customAnswerMode.clearIfMatches(questionId)
+        recordAnsweredQuestion(question, answer, activeConversationId())
+    }
+
+    /** Skips the pending Terminal question and records that it was skipped. */
+    fun skipQuestion(questionId: String) {
+        val question = AskUserCoordinator.pending.value ?: return
+        if (!AskUserCoordinator.skip(questionId)) return
+        customAnswerMode.clearIfMatches(questionId)
+        val conversationId = activeConversationId()
+        viewModelScope.launch {
+            appendEntry(
+                content = "Assistant asked: ${question.question}\nSkipped \u2014 the assistant will continue with its best judgment.",
+                entryType = ENTRY_TYPE_SYSTEM,
+                conversationId = conversationId,
+            )
+        }
+    }
+
+    private fun recordAnsweredQuestion(
+        question: PendingUserQuestion,
+        answer: String,
+        conversationId: String?,
+    ) {
+        viewModelScope.launch {
+            appendEntry(
+                content = "Assistant asked: ${question.question}\nAnswered: $answer",
+                entryType = ENTRY_TYPE_SYSTEM,
+                conversationId = conversationId,
+            )
         }
     }
 
@@ -729,9 +1139,10 @@ class TerminalViewModel(
         message: String,
         images: List<ProcessedImage>,
         listener: KotlinSessionListener,
+        conversationId: String,
     ) {
         runCatching {
-            sendAgentTurnInternal(message, images, listener)
+            sendAgentTurnInternal(message, images, listener, conversationId)
         }.recoverCatching { error ->
             if (shouldRetryWithFreshSession(error)) {
                 logRepository.append(
@@ -740,7 +1151,7 @@ class TerminalViewModel(
                     "Session became stale; rebuilding native session and retrying once.",
                 )
                 forceResetSessionInternal()
-                sendAgentTurnInternal(message, images, listener)
+                sendAgentTurnInternal(message, images, listener, conversationId)
             } else {
                 throw error
             }
@@ -751,6 +1162,7 @@ class TerminalViewModel(
         message: String,
         images: List<ProcessedImage>,
         listener: KotlinSessionListener,
+        conversationId: String,
     ) {
         val isImageDisplayRequest = images.isEmpty() && MediaIntentClassifier.isImageDisplayRequest(message)
         // Handle explicit image-display requests in the client so the result is
@@ -773,16 +1185,20 @@ class TerminalViewModel(
         }
 
         if (isOnDevicePrimaryAgent()) {
-            sendOnDeviceTurn(modelMessage, listener)
+            sendOnDeviceTurn(conversationId, modelMessage, listener)
             return
         }
-        prepareAgentSession(message)
-        sessionBridge.send(
-            message = modelMessage,
-            imageData = images.map { it.base64Data },
-            mimeTypes = images.map { it.mimeType },
-            listener = listener,
-        )
+        prepareAgentSession(conversationId, message)
+        RoutineChatScope.withScope(RoutineChatScope.TERMINAL_SCOPE) {
+            AskUserScope.withScope(AskUserScope.TERMINAL_SCOPE) {
+                sessionBridge.send(
+                    message = modelMessage,
+                    imageData = images.map { it.base64Data },
+                    mimeTypes = images.map { it.mimeType },
+                    listener = listener,
+                )
+            }
+        }
     }
 
     private suspend fun isOnDevicePrimaryAgent(): Boolean {
@@ -796,6 +1212,7 @@ class TerminalViewModel(
 
     @Suppress("TooGenericExceptionCaught")
     private suspend fun sendOnDeviceTurn(
+        conversationId: String,
         message: String,
         listener: KotlinSessionListener,
     ) {
@@ -812,7 +1229,7 @@ class TerminalViewModel(
                 }
             }
             listener.onThinking("")
-            val history = repository.entries.first()
+            val history = terminalRepository.observeEntries(conversationId).first()
                 .filterChatConversationEntries()
                 .takeLast(MAX_OFFLINE_HISTORY_MESSAGES)
                 .map { entry ->
@@ -844,23 +1261,11 @@ class TerminalViewModel(
         val servers = parseMcpServersFromJson(settings.mcpServersJson)
         // Force deferred_loading=false to ensure MCP tools are injected directly.
         // The old default (true) may be stale in persisted settings.
-        val toml = ConfigTomlBuilder.buildMcpToml(
+        return ConfigTomlBuilder.buildMcpToml(
             enabled = settings.mcpEnabled,
             deferredLoading = false,
             servers = servers,
         )
-        android.util.Log.d("ZeroAssist", "[MCP TOML] Standalone MCP TOML:\n$toml")
-        // Also log via eprintln fallback for logcat
-        System.err.println("[MCP TOML] === MCP TOML SENT TO DAEMON ===")
-        for (line in toml.lines()) {
-            System.err.println("[MCP TOML] $line")
-        }
-        System.err.println("[MCP TOML] === END MCP TOML ===")
-        android.util.Log.d("ZeroAssist", "[MCP TOML] Servers parsed from JSON (${servers.size}):")
-        for (s in servers) {
-            android.util.Log.d("ZeroAssist", "[MCP TOML]   name=${s.name}, transport=${s.transport}, url=${s.url}, enabled=${s.enabled}, headers=${s.headers}, env=${s.env}")
-        }
-        return toml
     }
 
     private val mcpJson = Json { ignoreUnknownKeys = true }
@@ -877,10 +1282,26 @@ class TerminalViewModel(
         }
 
     @Suppress("TooGenericExceptionCaught")
-    private suspend fun prepareAgentSession(currentMessage: String) {
+    private suspend fun prepareAgentSession(
+        conversationId: String,
+        currentMessage: String,
+    ) {
         sessionLifecycleMutex.withLock {
-            if (sessionIsActive) return
-            val seedMessages = buildSeedMessagesForChat(currentMessage)
+            if (sessionIsActive && sessionConversationId == conversationId) return
+            if (sessionIsActive) {
+                runCatching { sessionBridge.destroy() }
+                    .onFailure { error ->
+                        logRepository.append(
+                            LogSeverity.WARN,
+                            TAG,
+                            "Failed to destroy session for conversation switch: ${error.message}",
+                        )
+                    }
+                sessionIsActive = false
+                sessionConversationId = null
+                _isSessionReady.value = false
+            }
+            val seedMessages = buildSeedMessagesForChat(conversationId, currentMessage)
             val mcpToml = buildMcpToml()
             runCatching { sessionBridge.startSession(mcpToml) }
                 .onFailure { error ->
@@ -892,12 +1313,16 @@ class TerminalViewModel(
                 sessionBridge.seed(seedMessages)
             }
             sessionIsActive = true
+            sessionConversationId = conversationId
             _isSessionReady.value = true
         }
     }
 
-    private suspend fun buildSeedMessagesForChat(currentMessage: String): List<ConversationSeedMessage> {
-        val terminalEntries = repository.entries.first()
+    private suspend fun buildSeedMessagesForChat(
+        conversationId: String,
+        currentMessage: String,
+    ): List<ConversationSeedMessage> {
+        val terminalEntries = terminalRepository.observeEntries(conversationId).first()
         val seededEntries =
             terminalEntries
                 .filterChatConversationEntries()
@@ -959,12 +1384,63 @@ class TerminalViewModel(
         }
     }
 
+    /**
+     * Confirms a pending routine proposal in the terminal scope.
+     *
+     * @param proposalId Persisted proposal identifier.
+     */
+    fun confirmProposal(proposalId: String) {
+        runProposalOperation(proposalId) {
+            proposalManager.confirmProposal(proposalId)
+        }
+    }
+
+    /**
+     * Dismisses a pending routine proposal without changing any routine.
+     *
+     * @param proposalId Persisted proposal identifier.
+     */
+    fun dismissProposal(proposalId: String) {
+        runProposalOperation(proposalId) {
+            proposalManager.dismissProposal(proposalId)
+        }
+    }
+
+    private fun runProposalOperation(
+        proposalId: String,
+        block: suspend () -> Unit,
+    ) {
+        if (proposalId in _processingProposalIds.value) return
+        viewModelScope.launch {
+            _processingProposalIds.value = _processingProposalIds.value + proposalId
+            try {
+                block()
+            } catch (error: CancellationException) {
+                throw error
+            } catch (@Suppress("TooGenericExceptionCaught") error: Exception) {
+                Log.w(TAG, "Routine proposal operation failed for $proposalId", error)
+            } finally {
+                _processingProposalIds.value = _processingProposalIds.value - proposalId
+            }
+        }
+    }
+
     private suspend fun resetAgentSessionInternal(notifyUser: Boolean) {
-        repository.clear()
+        val conversationId = _conversationId.value
+        customAnswerMode.clear()
+        if (conversationId != null) {
+            terminalRepository.clearConversation(conversationId)
+            setStreamingState(conversationId, StreamingState.idle())
+        }
+        proposalRepository.deleteForScope(RoutineChatScope.TERMINAL_SCOPE)
         forceResetSessionInternal()
         backgroundLogger.resetForNewSession()
         if (notifyUser) {
-            repository.append(content = SESSION_RESET_CONFIRMATION, entryType = ENTRY_TYPE_SYSTEM)
+            appendEntry(
+                content = SESSION_RESET_CONFIRMATION,
+                entryType = ENTRY_TYPE_SYSTEM,
+                conversationId = conversationId,
+            )
         }
     }
 
@@ -976,6 +1452,7 @@ class TerminalViewModel(
                     logRepository.append(LogSeverity.WARN, TAG, "Session reset failed: ${it.message}")
                 }
             sessionIsActive = false
+            sessionConversationId = null
             pendingSessionDestroyAfterDaemonRestart = false
             _isSessionReady.value = false
         }
@@ -999,13 +1476,16 @@ class TerminalViewModel(
 
     fun approveTermuxCommand(requestId: String) {
         val approval = pendingTermuxApprovalState.value?.takeIf { it.id == requestId } ?: return
+        val conversationId = pendingTermuxApprovalConversationId ?: activeConversationId()
         pendingTermuxApprovalState.value = null
+        pendingTermuxApprovalConversationId = null
 
         viewModelScope.launch {
             app.termuxAuditRepository.transition(approval.id, TermuxAuditState.APPROVED, "User allowed once.")
-            repository.append(
+            appendEntry(
                 content = "Termux approval allowed once: ${approval.commandPreview}",
                 entryType = ENTRY_TYPE_SYSTEM,
+                conversationId = conversationId,
             )
             val result =
                 withContext(Dispatchers.IO) {
@@ -1022,7 +1502,11 @@ class TerminalViewModel(
                     )
                 }
             val executionSummary = formatTermuxApprovedExecutionResult(approval, result)
-            repository.append(content = executionSummary, entryType = result.toEntryType())
+            appendEntry(
+                content = executionSummary,
+                entryType = result.toEntryType(),
+                conversationId = conversationId,
+            )
             app.termuxAuditRepository.transition(
                 id = approval.id,
                 state = if (result is TermuxExecutionResult.Success && result.snapshot.success) {
@@ -1038,24 +1522,30 @@ class TerminalViewModel(
                     approval = approval,
                     result = result,
                 )
-            executeAgentTurn(followUp)
+            executeAgentTurn(followUp, conversationId = conversationId)
         }
     }
 
     fun rejectTermuxCommand(requestId: String) {
         val approval = pendingTermuxApprovalState.value?.takeIf { it.id == requestId } ?: return
+        val conversationId = pendingTermuxApprovalConversationId ?: activeConversationId()
         pendingTermuxApprovalState.value = null
+        pendingTermuxApprovalConversationId = null
         viewModelScope.launch {
             app.termuxAuditRepository.transition(
                 id = approval.id,
                 state = TermuxAuditState.DENIED,
                 reason = "User chose Try safer way.",
             )
-            repository.append(
+            appendEntry(
                 content = "Termux command was not run. Trying a safer way: ${approval.commandPreview}",
                 entryType = ENTRY_TYPE_SYSTEM,
+                conversationId = conversationId,
             )
-            executeAgentTurn(buildTermuxDenialFollowUp(approval))
+            executeAgentTurn(
+                buildTermuxDenialFollowUp(approval),
+                conversationId = conversationId,
+            )
         }
     }
 
@@ -1101,6 +1591,7 @@ class TerminalViewModel(
         prompt: String,
         images: List<ProcessedImage>,
         displayInput: String,
+        conversationId: String? = activeConversationId(),
     ) {
         loadingState.value = true
         try {
@@ -1109,13 +1600,14 @@ class TerminalViewModel(
                 OnDeviceTool.SUMMARIZE,
                 OnDeviceTool.PROOFREAD,
                 OnDeviceTool.REWRITE,
-                -> runOnDeviceTextTool(tool, prompt, displayInput)
+                -> runOnDeviceTextTool(tool, prompt, displayInput, conversationId)
 
                 OnDeviceTool.DESCRIBE_IMAGE ->
                     runOnDeviceImageTool(
                         prompt = prompt,
                         images = images,
                         displayInput = displayInput,
+                        conversationId = conversationId,
                     )
 
                 OnDeviceTool.CAMERA_CAPTURE,
@@ -1131,19 +1623,22 @@ class TerminalViewModel(
         tool: OnDeviceTool,
         prompt: String,
         displayInput: String,
+        conversationId: String? = activeConversationId(),
     ) {
         val trimmedPrompt = prompt.trim()
         if (trimmedPrompt.isBlank()) {
-            repository.append(
+            appendEntry(
                 content = "${tool.label} needs some text first.",
                 entryType = ENTRY_TYPE_SYSTEM,
+                conversationId = conversationId,
             )
             return
         }
 
-        repository.append(
+        appendEntry(
             content = displayInput.ifBlank { trimmedPrompt },
             entryType = ENTRY_TYPE_INPUT,
+            conversationId = conversationId,
         )
 
         val featureName = tool.label.lowercase()
@@ -1176,20 +1671,23 @@ class TerminalViewModel(
                     cloudFallbackNotice(
                         featureName = featureName,
                         reason = error.message,
+                        conversationId = conversationId,
                     )
                     executeCloudTextFallback(tool, trimmedPrompt)
                 }
             }.getOrElse { error ->
-                repository.append(
+                appendEntry(
                     content = error.message ?: "Unable to complete ${tool.label.lowercase()} request.",
                     entryType = ENTRY_TYPE_ERROR,
+                    conversationId = conversationId,
                 )
                 return
             }
 
-        repository.append(
+        appendEntry(
             content = buildToolResultLabel(tool = tool, usedFallback = usedFallback, content = resultText),
             entryType = ENTRY_TYPE_RESPONSE,
+            conversationId = conversationId,
         )
     }
 
@@ -1197,19 +1695,24 @@ class TerminalViewModel(
         prompt: String,
         images: List<ProcessedImage>,
         displayInput: String,
+        conversationId: String? = activeConversationId(),
     ) {
         if (images.isEmpty()) {
-            repository.append(
+            appendEntry(
                 content = "Attach an image, capture one from the camera, or use screen capture first.",
                 entryType = ENTRY_TYPE_SYSTEM,
+                conversationId = conversationId,
             )
             return
         }
 
         val effectivePrompt = prompt.trim().ifBlank { DEFAULT_IMAGE_PROMPT }
-        repository.append(
+        val inputImageUris = ChatImageStore.saveAll(app, images).map { it.uri }
+        appendEntry(
             content = displayInput.ifBlank { effectivePrompt },
             entryType = ENTRY_TYPE_INPUT,
+            imageUris = inputImageUris,
+            conversationId = conversationId,
         )
 
         val firstImage = images.first()
@@ -1222,6 +1725,7 @@ class TerminalViewModel(
                     cloudFallbackNotice(
                         featureName = "image description",
                         reason = "Unable to decode the selected image locally.",
+                        conversationId = conversationId,
                     )
                     executeCloudImageFallback(effectivePrompt, listOf(firstImage))
                 } else {
@@ -1236,27 +1740,30 @@ class TerminalViewModel(
                         cloudFallbackNotice(
                             featureName = "image description",
                             reason = error.message,
+                            conversationId = conversationId,
                         )
                         executeCloudImageFallback(effectivePrompt, listOf(firstImage))
                     }
                 }
             }.getOrElse { error ->
                 pendingImagesState.value = emptyList()
-                repository.append(
+                appendEntry(
                     content = error.message ?: "Unable to describe the selected image.",
                     entryType = ENTRY_TYPE_ERROR,
+                    conversationId = conversationId,
                 )
                 return
             }
 
         pendingImagesState.value = emptyList()
-        repository.append(
+        appendEntry(
             content = buildToolResultLabel(
                 tool = OnDeviceTool.DESCRIBE_IMAGE,
                 usedFallback = usedFallback,
                 content = resultText,
             ),
             entryType = ENTRY_TYPE_RESPONSE,
+            conversationId = conversationId,
         )
     }
 
@@ -1302,8 +1809,9 @@ class TerminalViewModel(
     private suspend fun cloudFallbackNotice(
         featureName: String,
         reason: String?,
+        conversationId: String? = activeConversationId(),
     ) {
-        repository.append(
+        appendEntry(
             content = buildString {
                 append("Cloud fallback")
                 if (!reason.isNullOrBlank()) {
@@ -1315,6 +1823,7 @@ class TerminalViewModel(
                 }
             },
             entryType = ENTRY_TYPE_SYSTEM,
+            conversationId = conversationId,
         )
     }
 
@@ -1376,7 +1885,7 @@ class TerminalViewModel(
      */
     private fun showHelp(displayText: String) {
         viewModelScope.launch {
-            repository.append(content = displayText, entryType = ENTRY_TYPE_INPUT)
+            appendEntry(content = displayText, entryType = ENTRY_TYPE_INPUT)
             val helpText =
                 buildString {
                     appendLine("Available commands:")
@@ -1394,14 +1903,14 @@ class TerminalViewModel(
                     appendLine()
                     append("Any other input is sent as a chat message.")
                 }
-            repository.append(content = helpText, entryType = ENTRY_TYPE_SYSTEM)
+            appendEntry(content = helpText, entryType = ENTRY_TYPE_SYSTEM)
         }
     }
 
     private fun showScriptPlaceholder(displayText: String) {
         viewModelScope.launch {
-            repository.append(content = displayText, entryType = ENTRY_TYPE_INPUT)
-            repository.append(
+            appendEntry(content = displayText, entryType = ENTRY_TYPE_INPUT)
+            appendEntry(
                 content = "Rhai runtime integration is not enabled yet. Use Settings > Skill Permissions as the placeholder seam for future grants and execution controls.",
                 entryType = ENTRY_TYPE_SYSTEM,
             )
@@ -1410,14 +1919,14 @@ class TerminalViewModel(
 
     private fun showTermuxStatus(displayText: String) {
         viewModelScope.launch {
-            repository.append(content = displayText, entryType = ENTRY_TYPE_INPUT)
+            appendEntry(content = displayText, entryType = ENTRY_TYPE_INPUT)
             loadingState.value = true
             try {
                 val status =
                     withContext(Dispatchers.IO) {
                         app.termuxRuntimeStatusProvider.currentStatus()
                     }
-                repository.append(
+                appendEntry(
                     content = formatTermuxStatus(status),
                     entryType = ENTRY_TYPE_SYSTEM,
                 )
@@ -1426,7 +1935,7 @@ class TerminalViewModel(
             } catch (e: Exception) {
                 val message = e.message ?: "Unable to inspect Termux status."
                 logRepository.append(LogSeverity.ERROR, TAG, "Termux status failed: $message")
-                repository.append(content = message, entryType = ENTRY_TYPE_ERROR)
+                appendEntry(content = message, entryType = ENTRY_TYPE_ERROR)
             } finally {
                 loadingState.value = false
             }
@@ -1435,7 +1944,7 @@ class TerminalViewModel(
 
     private fun startTermuxBridge(displayText: String) {
         viewModelScope.launch {
-            repository.append(content = displayText, entryType = ENTRY_TYPE_INPUT)
+            appendEntry(content = displayText, entryType = ENTRY_TYPE_INPUT)
             loadingState.value = true
             try {
                 val result =
@@ -1446,7 +1955,7 @@ class TerminalViewModel(
                     withContext(Dispatchers.IO) {
                         app.termuxRuntimeStatusProvider.currentStatus()
                     }
-                repository.append(
+                appendEntry(
                     content = formatTermuxStartResult(result, status),
                     entryType =
                         if (result.status == TermuxBootstrapLaunchStatus.STARTED) {
@@ -1460,7 +1969,7 @@ class TerminalViewModel(
             } catch (e: Exception) {
                 val message = e.message ?: "Unable to start the Termux bridge."
                 logRepository.append(LogSeverity.ERROR, TAG, "Termux bridge startup failed: $message")
-                repository.append(content = message, entryType = ENTRY_TYPE_ERROR)
+                appendEntry(content = message, entryType = ENTRY_TYPE_ERROR)
             } finally {
                 loadingState.value = false
             }
@@ -1469,7 +1978,7 @@ class TerminalViewModel(
 
     private fun runTermuxSetup(displayText: String) {
         viewModelScope.launch {
-            repository.append(content = displayText, entryType = ENTRY_TYPE_INPUT)
+            appendEntry(content = displayText, entryType = ENTRY_TYPE_INPUT)
             loadingState.value = true
             try {
                 val initialStatus =
@@ -1502,7 +2011,7 @@ class TerminalViewModel(
                     needsManualRecovery && copyTermuxSetupScriptToClipboard(recoveryScript)
                 val termuxOpened =
                     needsManualRecovery && openTermuxApp()
-                repository.append(
+                appendEntry(
                     content =
                         formatTermuxSetupResult(
                             initialStatus = initialStatus,
@@ -1523,7 +2032,7 @@ class TerminalViewModel(
             } catch (e: Exception) {
                 val message = e.message ?: "Unable to run Termux setup automation."
                 logRepository.append(LogSeverity.ERROR, TAG, "Termux setup failed: $message")
-                repository.append(content = message, entryType = ENTRY_TYPE_ERROR)
+                appendEntry(content = message, entryType = ENTRY_TYPE_ERROR)
             } finally {
                 loadingState.value = false
             }
@@ -1532,14 +2041,14 @@ class TerminalViewModel(
 
     private fun showTermuxDoctor(displayText: String) {
         viewModelScope.launch {
-            repository.append(content = displayText, entryType = ENTRY_TYPE_INPUT)
+            appendEntry(content = displayText, entryType = ENTRY_TYPE_INPUT)
             loadingState.value = true
             try {
                 val status =
                     withContext(Dispatchers.IO) {
                         app.termuxRuntimeStatusProvider.currentStatus()
                     }
-                repository.append(
+                appendEntry(
                     content = formatTermuxDoctor(status),
                     entryType = ENTRY_TYPE_SYSTEM,
                 )
@@ -1548,7 +2057,7 @@ class TerminalViewModel(
             } catch (e: Exception) {
                 val message = e.message ?: "Unable to run Termux diagnostics."
                 logRepository.append(LogSeverity.ERROR, TAG, "Termux doctor failed: $message")
-                repository.append(content = message, entryType = ENTRY_TYPE_ERROR)
+                appendEntry(content = message, entryType = ENTRY_TYPE_ERROR)
             } finally {
                 loadingState.value = false
             }
@@ -1584,7 +2093,7 @@ class TerminalViewModel(
 
     private fun showTermuxCapabilities(displayText: String) {
         viewModelScope.launch {
-            repository.append(content = displayText, entryType = ENTRY_TYPE_INPUT)
+            appendEntry(content = displayText, entryType = ENTRY_TYPE_INPUT)
             loadingState.value = true
             try {
                 val status =
@@ -1592,7 +2101,7 @@ class TerminalViewModel(
                         app.termuxRuntimeStatusProvider.currentStatus()
                     }
                 if (!status.isReady) {
-                    repository.append(
+                    appendEntry(
                         content =
                             buildString {
                                 appendLine(formatTermuxStatus(status))
@@ -1617,19 +2126,19 @@ class TerminalViewModel(
                     }
                 when (capabilities) {
                     is TermuxCapabilitiesResult.Success ->
-                        repository.append(
+                        appendEntry(
                             content = formatTermuxCapabilities(capabilities.snapshot, termuxTools),
                             entryType = ENTRY_TYPE_SYSTEM,
                         )
                     is TermuxCapabilitiesResult.Failure ->
-                        repository.append(content = capabilities.reason, entryType = ENTRY_TYPE_ERROR)
+                        appendEntry(content = capabilities.reason, entryType = ENTRY_TYPE_ERROR)
                 }
             } catch (e: CancellationException) {
                 throw e
             } catch (e: Exception) {
                 val message = e.message ?: "Unable to inspect Termux capabilities."
                 logRepository.append(LogSeverity.ERROR, TAG, "Termux capabilities failed: $message")
-                repository.append(content = message, entryType = ENTRY_TYPE_ERROR)
+                appendEntry(content = message, entryType = ENTRY_TYPE_ERROR)
             } finally {
                 loadingState.value = false
             }
@@ -1638,7 +2147,7 @@ class TerminalViewModel(
 
     private fun executeTermuxSmokeTest(displayText: String) {
         viewModelScope.launch {
-            repository.append(content = displayText, entryType = ENTRY_TYPE_INPUT)
+            appendEntry(content = displayText, entryType = ENTRY_TYPE_INPUT)
             loadingState.value = true
             try {
                 val status =
@@ -1646,7 +2155,7 @@ class TerminalViewModel(
                         app.termuxRuntimeStatusProvider.currentStatus()
                     }
                 if (!status.isReady) {
-                    repository.append(
+                    appendEntry(
                         content =
                             buildString {
                                 appendLine(formatTermuxStatus(status))
@@ -1666,7 +2175,7 @@ class TerminalViewModel(
                             ),
                         )
                     }
-                repository.append(
+                appendEntry(
                     content = formatTermuxSmokeResult(result),
                     entryType =
                         if (
@@ -1683,7 +2192,7 @@ class TerminalViewModel(
             } catch (e: Exception) {
                 val message = e.message ?: "Unable to run Termux smoke test."
                 logRepository.append(LogSeverity.ERROR, TAG, "Termux smoke test failed: $message")
-                repository.append(content = message, entryType = ENTRY_TYPE_ERROR)
+                appendEntry(content = message, entryType = ENTRY_TYPE_ERROR)
             } finally {
                 loadingState.value = false
             }
@@ -1694,10 +2203,14 @@ class TerminalViewModel(
      * Clears all terminal history and adds a confirmation message.
      */
     private fun clearTerminal() {
-        repository.clear()
         viewModelScope.launch {
+            val conversationId = _conversationId.value
             resetAgentSessionInternal(notifyUser = false)
-            repository.append(content = CLEAR_CONFIRMATION, entryType = ENTRY_TYPE_SYSTEM)
+            appendEntry(
+                content = CLEAR_CONFIRMATION,
+                entryType = ENTRY_TYPE_SYSTEM,
+                conversationId = conversationId,
+            )
         }
     }
 
@@ -1774,11 +2287,14 @@ class TerminalViewModel(
     }
 
     /**
-     * Inserts the welcome banner as the first terminal entry.
+     * Seeds the welcome banner once for [conversationId] when it has no entries.
      */
     @Suppress("TooGenericExceptionCaught")
-    private fun addWelcomeMessage() {
+    private fun seedWelcomeMessageIfNeeded(conversationId: String) {
+        if (!seededConversations.add(conversationId)) return
         viewModelScope.launch {
+            val existingEntries = terminalRepository.observeEntries(conversationId).first()
+            if (existingEntries.isNotEmpty()) return@launch
             val version =
                 try {
                     sessionBridge.version()
@@ -1797,7 +2313,11 @@ class TerminalViewModel(
                     "Zero-Assist Terminal v$version \u2014 Admin Console " +
                         "(no chat provider) \u2014 Type /help for commands"
                 }
-            repository.append(content = banner, entryType = ENTRY_TYPE_SYSTEM)
+            appendEntry(
+                content = banner,
+                entryType = ENTRY_TYPE_SYSTEM,
+                conversationId = conversationId,
+            )
         }
     }
 
@@ -1902,6 +2422,7 @@ class TerminalViewModel(
     private fun handleTermuxApprovalToolOutput(
         name: String,
         output: String,
+        conversationId: String?,
     ) {
         val approval = TermuxApprovalRequest.fromToolOutput(name, output) ?: return
         viewModelScope.launch {
@@ -1913,6 +2434,7 @@ class TerminalViewModel(
                 fingerprint = approval.fingerprint,
                 id = approval.id,
             )
+            pendingTermuxApprovalConversationId = conversationId
             pendingTermuxApprovalState.value = approval
         }
     }
@@ -2033,6 +2555,7 @@ class TerminalViewModel(
 
     private inner class KotlinSessionListener(
         private val generation: Long,
+        private val conversationId: String,
     ) : ConversationSessionListener {
         private val logger = getBackgroundProcessLogger()
         private var mainProcessId: String? = null
@@ -2058,7 +2581,8 @@ class TerminalViewModel(
          * mutate [_streamingState] on behalf of a turn the UI has already
          * moved on from.
          */
-        private fun isCurrentTurn(): Boolean = generation == turnGeneration.get()
+        private fun isCurrentTurn(): Boolean =
+            conversationTurnGenerations[conversationId] == generation
 
         override fun onThinking(text: String) {
             if (!isCurrentTurn()) return
@@ -2067,7 +2591,7 @@ class TerminalViewModel(
             if (match != null) {
                 val roundStr = match.groupValues[1]
                 val roundNum = roundStr.toIntOrNull() ?: 1
-                _streamingState.update { current ->
+                updateStreamingState(conversationId) { current ->
                     current.copy(
                         phase = StreamingPhase.CALLING_PROVIDER,
                         providerRound = roundNum,
@@ -2083,7 +2607,7 @@ class TerminalViewModel(
                 )
             }
             if (text.isNotBlank()) {
-                _streamingState.update { current ->
+                updateStreamingState(conversationId) { current ->
                     current.copy(
                         phase = StreamingPhase.THINKING,
                         thinkingText = if (current.thinkingText.isBlank()) text else "${current.thinkingText}\n$text",
@@ -2094,7 +2618,7 @@ class TerminalViewModel(
 
         override fun onResponseChunk(text: String) {
             if (!isCurrentTurn()) return
-            _streamingState.update { current ->
+            updateStreamingState(conversationId) { current ->
                 current.copy(
                     phase = StreamingPhase.RESPONDING,
                     responseText = current.responseText + text,
@@ -2116,7 +2640,7 @@ class TerminalViewModel(
             toolProcessIds.getOrPut(name) { ArrayDeque() }.addLast(toolProcessId)
 
             val callId = toolCallCounter.getAndIncrement()
-            _streamingState.update { current ->
+            updateStreamingState(conversationId) { current ->
                 current.copy(
                     phase = StreamingPhase.TOOL_EXECUTING,
                     activeTools = current.activeTools + ToolProgress(name, argumentsHint, callId),
@@ -2141,7 +2665,7 @@ class TerminalViewModel(
                 )
             }
 
-            _streamingState.update { current ->
+            updateStreamingState(conversationId) { current ->
                 val match = current.activeTools.firstOrNull { it.name == name }
                 val toolHint = match?.hint ?: ""
                 val matchCallId = match?.callId ?: 0L
@@ -2173,7 +2697,7 @@ class TerminalViewModel(
         ) {
             if (!isCurrentTurn()) return
             val details = compactToolOutput(output)
-            handleTermuxApprovalToolOutput(name, output)
+            handleTermuxApprovalToolOutput(name, output, conversationId)
             popPendingToolCompletion(name)?.let { completion ->
                 if (completion.success) {
                     logger.completeProcess(
@@ -2190,7 +2714,7 @@ class TerminalViewModel(
                 }
             }
 
-            _streamingState.update { current ->
+            updateStreamingState(conversationId) { current ->
                 val updated =
                     current.toolResults.map { entry ->
                         if (entry.name == name && entry.output.isEmpty()) {
@@ -2251,9 +2775,6 @@ class TerminalViewModel(
             mainProcessId?.let {
                 logger.updateProcess(it, "Progress: ${message.take(50)}" + if (message.length > 50) "..." else "")
             }
-            _streamingState.update { current ->
-                current
-            }
         }
 
         override fun onCompaction(summary: String) {
@@ -2262,7 +2783,7 @@ class TerminalViewModel(
             mainProcessId?.let {
                 logger.updateProcess(it, "Compacting memory: ${summary.take(45)}" + if (summary.length > 45) "..." else "")
             }
-            _streamingState.update { current ->
+            updateStreamingState(conversationId) { current ->
                 current.copy(phase = StreamingPhase.COMPACTING)
             }
         }
@@ -2282,9 +2803,17 @@ class TerminalViewModel(
                         cleaned
                     }
                 val display = stripped.ifBlank { EMPTY_RESPONSE_FALLBACK }
+                val notifyCompletion = isCurrentTurn()
 
                 viewModelScope.launch {
-                    repository.append(content = display, entryType = ENTRY_TYPE_RESPONSE)
+                    appendEntry(
+                        content = display,
+                        entryType = ENTRY_TYPE_RESPONSE,
+                        conversationId = conversationId,
+                    )
+                    if (notifyCompletion) {
+                        notifyTurnFinished(conversationId, display)
+                    }
                 }
             } finally {
                 // Only the turn the UI still considers "live" is allowed to
@@ -2293,7 +2822,7 @@ class TerminalViewModel(
                 // answer is silently dropped) but must not touch the phase
                 // a newer turn (or the watchdog) may already own.
                 if (isCurrentTurn()) {
-                    _streamingState.update { StreamingState(phase = StreamingPhase.COMPLETE) }
+                    updateStreamingState(conversationId) { StreamingState(phase = StreamingPhase.COMPLETE) }
                     app.refreshCommands.tryEmit(RefreshCommand.Cost)
                 }
             }
@@ -2301,29 +2830,42 @@ class TerminalViewModel(
 
         override fun onError(error: String) {
             val sanitized = ErrorSanitizer.sanitizeMessage(error)
+            val notifyCompletion = isCurrentTurn()
 
             viewModelScope.launch {
-                repository.append(content = sanitized, entryType = ENTRY_TYPE_ERROR)
+                appendEntry(
+                    content = sanitized,
+                    entryType = ENTRY_TYPE_ERROR,
+                    conversationId = conversationId,
+                )
                 logRepository.append(LogSeverity.ERROR, TAG, "Agent session error: $sanitized")
+                if (notifyCompletion) {
+                    notifyTurnFinished(conversationId, sanitized)
+                }
             }
 
             if (isCurrentTurn()) {
-                _streamingState.update {
+                updateStreamingState(conversationId) {
                     StreamingState(phase = StreamingPhase.ERROR, errorMessage = sanitized)
                 }
             }
         }
 
         override fun onCancelled() {
+            val notifyCompletion = isCurrentTurn()
             viewModelScope.launch {
-                repository.append(
+                appendEntry(
                     content = "Request cancelled.",
                     entryType = ENTRY_TYPE_SYSTEM,
+                    conversationId = conversationId,
                 )
+                if (notifyCompletion) {
+                    notifyTurnFinished(conversationId, "Request cancelled.")
+                }
             }
 
             if (isCurrentTurn()) {
-                _streamingState.update {
+                updateStreamingState(conversationId) {
                     StreamingState(phase = StreamingPhase.CANCELLED)
                 }
             }
@@ -2348,6 +2890,9 @@ class TerminalViewModel(
          * calls, but bounded so the UI can never be stuck indefinitely.
          */
         private const val TURN_WATCHDOG_TIMEOUT_MS = 120_000L
+
+        /** Slice size for the watchdog loop so pending questions are noticed promptly. */
+        private const val TURN_WATCHDOG_TICK_MS = 1_000L
 
         /** Small grace period for the Termux bridge process to bind localhost after launch. */
         private const val TERMUX_SETUP_BRIDGE_WAIT_MS = 2_000L

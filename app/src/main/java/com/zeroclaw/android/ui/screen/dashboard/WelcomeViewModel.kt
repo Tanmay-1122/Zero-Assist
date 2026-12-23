@@ -160,8 +160,10 @@ internal fun buildGreetingText(
 }
 
 private fun deterministicIndex(time: LocalTime, periodIndex: Int, poolSize: Int): Int {
-    val seed = (time.hour * 60 + time.minute) + periodIndex * 1000
-    return seed.mod(poolSize)
+    // Use 15-minute buckets so the greeting varies through the day while
+    // staying deterministic for a given time.
+    val bucket = time.toSecondOfDay() / (15 * 60)
+    return (bucket + periodIndex * 1000).mod(poolSize)
 }
 
 internal fun extractUserName(identityJson: String): String {
@@ -193,7 +195,7 @@ internal val MORNING_GREETINGS =
         "Time to shine",
         "Hello sunshine",
         "What a great morning",
-        "Morning glory",
+        "A bright morning",
     )
 
 internal val AFTERNOON_GREETINGS =

@@ -60,6 +60,7 @@ pub(super) fn truncate_tool_args_hint(tool_name: &str, arguments_json: &str) -> 
         // Shell / execution
         "sandbox_execute" | "termux_run" => args.get("command").and_then(|v| v.as_str()),
         "device_control" => args.get("goal").and_then(|v| v.as_str()),
+        "ask_user" => args.get("question").and_then(|v| v.as_str()),
 
         // File / folder
         "shared_folder_list" | "shared_folder_read" | "shared_folder_write"
@@ -432,6 +433,12 @@ mod tests {
     fn test_truncate_tool_args_hint_termux_run() {
         let hint = truncate_tool_args_hint("termux_run", r#"{"command":"pkg install git"}"#);
         assert_eq!(hint, "pkg install git");
+    }
+
+    #[test]
+    fn test_truncate_tool_args_hint_ask_user() {
+        let hint = truncate_tool_args_hint("ask_user", r#"{"question":"Which browser?"}"#);
+        assert_eq!(hint, "Which browser?");
     }
 
     #[test]

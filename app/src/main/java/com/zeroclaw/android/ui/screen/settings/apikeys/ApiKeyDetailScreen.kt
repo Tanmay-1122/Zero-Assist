@@ -86,6 +86,7 @@ private const val BUTTON_INDICATOR_SPACING_DP = 12
  * @param onNavigateToQrScanner Callback to open the QR code scanner for key input.
  * @param edgeMargin Horizontal padding based on window width size class.
  * @param apiKeysViewModel The [ApiKeysViewModel] for key management.
+ * @param initialProviderId Provider to pre-select when adding a new key, or null.
  * @param scannedApiKey API key value scanned via QR code, empty when none.
  * @param onScannedApiKeyConsumed Callback to clear the scanned value after applying it.
  * @param modifier Modifier applied to the root layout.
@@ -97,6 +98,7 @@ fun ApiKeyDetailScreen(
     onNavigateToQrScanner: () -> Unit,
     edgeMargin: Dp,
     apiKeysViewModel: ApiKeysViewModel = viewModel(),
+    initialProviderId: String? = null,
     scannedApiKey: String = "",
     onScannedApiKeyConsumed: () -> Unit = {},
     modifier: Modifier = Modifier,
@@ -110,8 +112,8 @@ fun ApiKeyDetailScreen(
     val existingKey = remember(keyId, keys) { keys.find { it.id == keyId } }
     val isNewKey = keyId == null
 
-    var providerId by remember(existingKey) {
-        mutableStateOf(existingKey?.provider.orEmpty())
+    var providerId by remember(existingKey, initialProviderId) {
+        mutableStateOf(existingKey?.provider ?: initialProviderId.orEmpty())
     }
     var key by remember(existingKey) {
         mutableStateOf(existingKey?.key.orEmpty())
@@ -148,21 +150,6 @@ fun ApiKeyDetailScreen(
     val isSaving = saveState is SaveState.Saving
     val isTesting = connectionTestState is ConnectionTestState.Testing
 
-    val providerAlreadyExists =
-        remember(providerId, keys, keyId) {
-            if (keyId != null || providerId.isBlank()) {
-                false
-            } else {
-                val targetId = providerInfo?.id ?: providerId.lowercase()
-                keys.any { existing ->
-                    val existingId =
-                        ProviderRegistry.findById(existing.provider)?.id
-                            ?: existing.provider.lowercase()
-                    existingId == targetId
-                }
-            }
-        }
-
     val prefixValid =
         run {
             val warning =
@@ -177,8 +164,7 @@ fun ApiKeyDetailScreen(
         providerId.isNotBlank() &&
             (key.isNotBlank() || !needsKey) &&
             !isSaving &&
-            prefixValid &&
-            !providerAlreadyExists
+            prefixValid
 
     LaunchedEffect(providerId) {
         if (existingKey == null && providerInfo?.defaultBaseUrl?.isNotEmpty() == true) {
@@ -274,18 +260,6 @@ fun ApiKeyDetailScreen(
                         model = m,
                     )
                 },
-            )
-        }
-
-        if (providerAlreadyExists) {
-            Text(
-                text = "A key for ${providerInfo?.displayName ?: providerId} already exists",
-                color = MaterialTheme.colorScheme.error,
-                style = MaterialTheme.typography.bodySmall,
-                modifier =
-                    Modifier.semantics {
-                        liveRegion = LiveRegionMode.Polite
-                    },
             )
         }
 
@@ -436,6 +410,7 @@ private fun EditKeyForm(
             value = model,
             onValueChanged = onModelChanged,
             suggestions = providerInfo?.suggestedModels.orEmpty(),
+            providerId = providerId,
             liveSuggestions = availableModels,
             isLoadingLive = isLoadingModels,
             isLiveData = availableModels.isNotEmpty(),

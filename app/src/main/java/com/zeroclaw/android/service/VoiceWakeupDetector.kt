@@ -8,12 +8,11 @@ package com.zeroclaw.android.service
 
 import kotlinx.coroutines.flow.Flow
 import kotlinx.coroutines.flow.MutableStateFlow
-import kotlinx.coroutines.flow.emptyFlow
 
 private const val MISSING_WAKEUP_DETECTOR_MESSAGE =
     "Background wake word is unavailable until a local detector is bundled."
 
-/** Local wake-word detector capability exposed to app UI and future foreground-service plumbing. */
+/** Local wake-word detector capability exposed to settings and foreground service startup. */
 data class VoiceWakeupDetectorStatus(
     val available: Boolean,
     val foregroundServiceReady: Boolean,
@@ -31,43 +30,19 @@ data class VoiceWakeupDetectorStatus(
     }
 }
 
-/** Result for guarded foreground wake-up startup attempts. */
-sealed interface VoiceWakeupStartResult {
-    data object Started : VoiceWakeupStartResult
-
-    data class Unavailable(
-        val message: String,
-    ) : VoiceWakeupStartResult
-
-    data class Failed(
-        val message: String,
-    ) : VoiceWakeupStartResult
-}
-
-/**
- * Boundary for a future local foreground wake-word service.
- *
- * Implementations must remain on-device and must not start listening unless [status] reports
- * both local detector availability and foreground-service readiness.
- */
+/** Only the microphone foreground service owns the listening coroutine. Cancellation releases it. */
 interface VoiceWakeupDetector {
     val status: Flow<VoiceWakeupDetectorStatus>
 
-    val wakeEvents: Flow<Unit>
-        get() = emptyFlow()
+    fun reportStartFailure(message: String) = Unit
 
-    suspend fun startForegroundWakeup(): VoiceWakeupStartResult
-
-    suspend fun stopForegroundWakeup()
+    suspend fun listen()
 }
 
-/** Fail-closed detector used until a real local hotword engine is bundled. */
+/** Fail closed for hosts without an Android detector. */
 class MissingVoiceWakeupDetector : VoiceWakeupDetector {
     override val status: Flow<VoiceWakeupDetectorStatus> =
         MutableStateFlow(VoiceWakeupDetectorStatus.Unavailable)
 
-    override suspend fun startForegroundWakeup(): VoiceWakeupStartResult =
-        VoiceWakeupStartResult.Unavailable(VoiceWakeupDetectorStatus.Unavailable.message)
-
-    override suspend fun stopForegroundWakeup() = Unit
+    override suspend fun listen(): Nothing = error(MISSING_WAKEUP_DETECTOR_MESSAGE)
 }

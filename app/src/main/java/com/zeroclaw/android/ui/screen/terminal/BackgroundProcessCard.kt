@@ -6,17 +6,15 @@
 
 package com.zeroclaw.android.ui.screen.terminal
 
-import androidx.compose.animation.AnimatedContent
 import androidx.compose.animation.AnimatedVisibility
-import androidx.compose.animation.core.RepeatMode
-import androidx.compose.animation.core.animateFloatAsState
-import androidx.compose.animation.core.infiniteRepeatable
+import androidx.compose.animation.EnterTransition
+import androidx.compose.animation.ExitTransition
 import androidx.compose.animation.core.tween
 import androidx.compose.animation.expandVertically
 import androidx.compose.animation.fadeIn
 import androidx.compose.animation.fadeOut
 import androidx.compose.animation.shrinkVertically
-import androidx.compose.animation.togetherWith
+import androidx.compose.foundation.BorderStroke
 import androidx.compose.foundation.ExperimentalFoundationApi
 import androidx.compose.foundation.background
 import androidx.compose.foundation.border
@@ -64,15 +62,16 @@ import com.zeroclaw.android.model.BackgroundProcessState
 import com.zeroclaw.android.model.ProcessStatus
 import com.zeroclaw.android.model.ProcessType
 import com.zeroclaw.android.model.label
+import com.zeroclaw.android.ui.theme.AppSuccess
+import com.zeroclaw.android.util.LocalPowerSaveMode
 
 /**
- * Premium glass-morphic card displaying live background processes in real-time.
+ * Flat status card displaying live background processes.
  *
- * Features:
- * - Clean, sleek design with pulsing indicators
- * - Emoji-based icons for different process types
- * - Animated row insertions
- * - Auto-scrolling to latest entries
+ * Uses the same quiet card language as the terminal: `surfaceVariant` fill,
+ * hairline outline border, neutral icon tiles, and a single semantic status
+ * accent. Expand/collapse and row-insertion animations are skipped when
+ * [LocalPowerSaveMode] is active.
  */
 @OptIn(ExperimentalFoundationApi::class)
 @Composable
@@ -84,6 +83,7 @@ fun BackgroundProcessCard(
 ) {
     if (!state.isVisible) return
 
+    val isPowerSave = LocalPowerSaveMode.current
     val listState = rememberLazyListState()
 
     // Auto-scroll on new entry if expanded
@@ -97,24 +97,34 @@ fun BackgroundProcessCard(
     val activeCount = state.processes.count { it.status == ProcessStatus.ACTIVE }
     val hasActive = activeCount > 0
     val headerText = if (hasActive) {
-        "● $activeCount process${if (activeCount > 1) "es" else ""} running"
+        "$activeCount process${if (activeCount > 1) "es" else ""} running"
     } else if (state.processes.isNotEmpty()) {
-        "✓ All processes completed"
+        "All processes completed"
     } else {
-        "Waiting for operations..."
+        "Waiting for operations…"
     }
+    val shape = RoundedCornerShape(12.dp)
+    val expandEnter =
+        if (isPowerSave) {
+            EnterTransition.None
+        } else {
+            expandVertically(expandFrom = Alignment.Top) + fadeIn(tween(180))
+        }
+    val expandExit =
+        if (isPowerSave) {
+            ExitTransition.None
+        } else {
+            shrinkVertically(shrinkTowards = Alignment.Top) + fadeOut(tween(140))
+        }
+    val previewEnter = if (isPowerSave) EnterTransition.None else expandVertically() + fadeIn(tween(180))
+    val previewExit = if (isPowerSave) ExitTransition.None else shrinkVertically() + fadeOut(tween(140))
 
     Surface(
-        modifier = modifier
-            .fillMaxWidth()
-            .border(
-                1.dp,
-                MaterialTheme.colorScheme.outlineVariant.copy(alpha = 0.5f),
-                RoundedCornerShape(12.dp)
-            ),
-        shape = RoundedCornerShape(12.dp),
-        color = MaterialTheme.colorScheme.surfaceVariant.copy(alpha = 0.85f),
-        shadowElevation = 2.dp,
+        modifier = modifier.fillMaxWidth(),
+        shape = shape,
+        color = MaterialTheme.colorScheme.surfaceVariant,
+        border = BorderStroke(1.dp, MaterialTheme.colorScheme.outline.copy(alpha = 0.18f)),
+        shadowElevation = 0.dp,
     ) {
         Column(modifier = Modifier.fillMaxWidth()) {
             // Header
@@ -127,26 +137,11 @@ fun BackgroundProcessCard(
                 horizontalArrangement = Arrangement.SpaceBetween,
             ) {
                 Row(verticalAlignment = Alignment.CenterVertically) {
-                    val primaryColor = MaterialTheme.colorScheme.primary
-                    
-                    val pulseAlpha by animateFloatAsState(
-                        targetValue = if (hasActive) 1.0f else 1.0f,
-                        animationSpec = if (hasActive) {
-                            infiniteRepeatable(
-                                animation = tween(900),
-                                repeatMode = RepeatMode.Reverse,
-                            )
-                        } else {
-            tween<Float>(1)
-                        },
-                        label = "headerPulseAlpha"
-                    )
-
                     Text(
                         text = headerText,
                         fontSize = 13.sp,
                         fontWeight = if (hasActive) FontWeight.SemiBold else FontWeight.Medium,
-                        color = if (hasActive) primaryColor.copy(alpha = pulseAlpha) else MaterialTheme.colorScheme.onSurface,
+                        color = if (hasActive) MaterialTheme.colorScheme.primary else MaterialTheme.colorScheme.onSurfaceVariant,
                     )
                 }
 
@@ -179,12 +174,12 @@ fun BackgroundProcessCard(
                 }
             }
 
-            HorizontalDivider(thickness = 0.5.dp, color = MaterialTheme.colorScheme.outlineVariant.copy(alpha = 0.4f))
+            HorizontalDivider(thickness = 1.dp, color = MaterialTheme.colorScheme.outline.copy(alpha = 0.12f))
 
             AnimatedVisibility(
                 visible = state.isExpanded,
-                enter = expandVertically(expandFrom = Alignment.Top) + fadeIn(),
-                exit = shrinkVertically(shrinkTowards = Alignment.Top) + fadeOut()
+                enter = expandEnter,
+                exit = expandExit,
             ) {
                 LazyColumn(
                     state = listState,
@@ -198,10 +193,10 @@ fun BackgroundProcessCard(
                         key = { index, process -> backgroundProcessRenderKey(process, index) },
                         contentType = { _, _ -> "process" },
                     ) { _, process ->
-                        Box(modifier = Modifier.animateItem(tween(250))) {
+                        Box(modifier = if (isPowerSave) Modifier else Modifier.animateItem(tween(220))) {
                             BackgroundProcessRow(process)
                         }
-                        HorizontalDivider(thickness = 0.5.dp, color = MaterialTheme.colorScheme.outlineVariant.copy(alpha = 0.2f))
+                        HorizontalDivider(thickness = 1.dp, color = MaterialTheme.colorScheme.outline.copy(alpha = 0.08f))
                     }
                 }
             }
@@ -209,8 +204,8 @@ fun BackgroundProcessCard(
             // Collapsed summary preview
             AnimatedVisibility(
                 visible = !state.isExpanded && state.processes.isNotEmpty(),
-                enter = expandVertically() + fadeIn(),
-                exit = shrinkVertically() + fadeOut()
+                enter = previewEnter,
+                exit = previewExit,
             ) {
                 val latest = state.processes.lastOrNull()
                 if (latest != null) {
@@ -242,24 +237,16 @@ fun BackgroundProcessCard(
 private fun BackgroundProcessRow(process: BackgroundProcessEntry) {
     val isActive = process.status == ProcessStatus.ACTIVE
     val isFailed = process.status == ProcessStatus.FAILED
-
-    val alpha by animateFloatAsState(
-        targetValue = if (isActive) 1.0f else 1.0f,
-        animationSpec = if (isActive) {
-            infiniteRepeatable(
-                animation = tween(800),
-                repeatMode = RepeatMode.Reverse,
-            )
-        } else {
-            tween<Float>(1)
-        },
-        label = "rowAlpha"
-    )
+    val isPowerSave = LocalPowerSaveMode.current
+    val pulse = rememberChatPulse(powerSave = isPowerSave, label = "process-status", durationMs = 1_600)
+    val dotAlpha = if (isActive) 0.45f + 0.55f * pulse.value else 1f
 
     Row(
         modifier = Modifier
             .fillMaxWidth()
-            .background(if (isActive) MaterialTheme.colorScheme.surface.copy(alpha = 0.3f) else Color.Transparent)
+            .background(
+                if (isActive) MaterialTheme.colorScheme.primary.copy(alpha = 0.04f) else Color.Transparent,
+            )
             .padding(horizontal = 16.dp, vertical = 12.dp),
         verticalAlignment = Alignment.Top
     ) {
@@ -272,7 +259,7 @@ private fun BackgroundProcessRow(process: BackgroundProcessEntry) {
                 text = process.description,
                 fontSize = 13.sp,
                 fontWeight = if (isActive) FontWeight.Medium else FontWeight.Normal,
-                color = MaterialTheme.colorScheme.onSurface.copy(alpha = alpha),
+                color = MaterialTheme.colorScheme.onSurface,
                 lineHeight = 18.sp
             )
             if (process.details.isNotEmpty()) {
@@ -303,7 +290,7 @@ private fun BackgroundProcessRow(process: BackgroundProcessEntry) {
             contentAlignment = Alignment.Center
         ) {
             val statusColor = when (process.status) {
-                ProcessStatus.ACTIVE -> Color(0xFF4CAF50)
+                ProcessStatus.ACTIVE -> AppSuccess
                 ProcessStatus.COMPLETED -> MaterialTheme.colorScheme.onSurfaceVariant.copy(alpha = 0.5f)
                 ProcessStatus.FAILED -> MaterialTheme.colorScheme.error
                 ProcessStatus.CANCELLED -> MaterialTheme.colorScheme.onSurfaceVariant
@@ -314,7 +301,7 @@ private fun BackgroundProcessRow(process: BackgroundProcessEntry) {
                     .size(8.dp)
                     .clip(CircleShape)
                     .background(statusColor)
-                    .alpha(if (isActive) alpha else 1.0f)
+                    .alpha(dotAlpha)
             )
         }
     }
@@ -322,16 +309,16 @@ private fun BackgroundProcessRow(process: BackgroundProcessEntry) {
 
 @Composable
 private fun TypeIcon(type: ProcessType) {
-    val (emoji, bgColor) = when (type) {
-        ProcessType.SEARCH -> "🔍" to Color(0xFFE3F2FD)
-        ProcessType.FILE_READ -> "📄" to Color(0xFFF5F5F5)
-        ProcessType.FILE_WRITE -> "💾" to Color(0xFFE8F5E9)
-        ProcessType.API_CALL -> "📡" to Color(0xFFF3E5F5)
-        ProcessType.MEMORY_OP -> "🧠" to Color(0xFFFFF3E0)
-        ProcessType.ANALYSIS -> "🔬" to Color(0xFFE0F7FA)
-        ProcessType.TOOL_EXEC -> "🔧" to Color(0xFFFFF8E1)
-        ProcessType.DECISION -> "✅" to Color(0xFFFCE4EC)
-        ProcessType.OTHER -> "⚙️" to Color(0xFFECEFF1)
+    val emoji = when (type) {
+        ProcessType.SEARCH -> "🔍"
+        ProcessType.FILE_READ -> "📄"
+        ProcessType.FILE_WRITE -> "💾"
+        ProcessType.API_CALL -> "📡"
+        ProcessType.MEMORY_OP -> "🧠"
+        ProcessType.ANALYSIS -> "🔬"
+        ProcessType.TOOL_EXEC -> "🔧"
+        ProcessType.DECISION -> "✅"
+        ProcessType.OTHER -> "⚙️"
     }
 
     Box(
@@ -339,7 +326,12 @@ private fun TypeIcon(type: ProcessType) {
         modifier = Modifier
             .size(26.dp)
             .clip(RoundedCornerShape(6.dp))
-            .background(bgColor)
+            .background(MaterialTheme.colorScheme.surface)
+            .border(
+                1.dp,
+                MaterialTheme.colorScheme.outline.copy(alpha = 0.14f),
+                RoundedCornerShape(6.dp),
+            )
     ) {
         Text(text = emoji, fontSize = 12.sp)
     }

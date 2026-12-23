@@ -19,7 +19,6 @@ import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.Text
 import androidx.compose.runtime.Composable
 import androidx.compose.ui.Modifier
-import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.unit.dp
 import com.zeroclaw.android.model.ActivityEvent
@@ -71,7 +70,7 @@ private fun TimelineEventRow(
 ) {
     val dotColor =
         when (event.type) {
-            ActivityType.DAEMON_ERROR -> Color(0xFFFF5C5C)
+            ActivityType.DAEMON_ERROR -> MaterialTheme.colorScheme.error
             ActivityType.DAEMON_STARTED,
             ActivityType.DAEMON_STOPPED,
             ActivityType.NETWORK_CHANGE,

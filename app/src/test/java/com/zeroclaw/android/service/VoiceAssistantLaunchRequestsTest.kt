@@ -10,14 +10,14 @@ import kotlinx.coroutines.CoroutineStart
 import kotlinx.coroutines.async
 import kotlinx.coroutines.flow.first
 import kotlinx.coroutines.test.runTest
-import org.junit.jupiter.api.Assertions.assertNotNull
+import org.junit.jupiter.api.Assertions.assertEquals
 import org.junit.jupiter.api.DisplayName
 import org.junit.jupiter.api.Test
 
 @DisplayName("VoiceAssistantLaunchRequests")
 class VoiceAssistantLaunchRequestsTest {
     @Test
-    fun `requestOpen is buffered until popup host collects it`() =
+    fun `requestOpen is buffered until the app is ready`() =
         runTest {
             val requests = VoiceAssistantLaunchRequests()
 
@@ -27,6 +27,15 @@ class VoiceAssistantLaunchRequestsTest {
                 async(start = CoroutineStart.UNDISPATCHED) {
                     requests.requests.first()
                 }.await()
-            assertNotNull(received)
+            assertEquals(VoiceAssistantLaunchRequests.Destination.Assistant, received)
+        }
+
+    @Test
+    fun `latest destination wins while waiting for unlock`() =
+        runTest {
+            val requests = VoiceAssistantLaunchRequests()
+            requests.requestOpen()
+            requests.requestOpen(VoiceAssistantLaunchRequests.Destination.Settings)
+            assertEquals(VoiceAssistantLaunchRequests.Destination.Settings, requests.requests.first())
         }
 }

@@ -299,13 +299,6 @@ interface SettingsRepository {
     suspend fun setGatewayAllowPublicBind(allowed: Boolean)
 
     /**
-     * Updates the web distribution directory path for the gateway static files.
-     *
-     * @param dir Absolute path to the web/dist directory.
-     */
-    suspend fun setGatewayWebDistDir(dir: String)
-
-    /**
      * Updates the list of authorized pairing tokens.
      *
      * @param tokens Comma-separated token strings.
@@ -430,6 +423,9 @@ interface SettingsRepository {
      * @param enabled Whether Composio is active.
      */
     suspend fun setComposioEnabled(enabled: Boolean)
+
+    /** Select a verified account and enable the plugin, or disconnect and leave manual access off. */
+    suspend fun setComposioAccountConnected(connected: Boolean)
 
     /**
      * Updates the Composio API key.
@@ -960,6 +956,21 @@ interface SettingsRepository {
     /** Sets pre-approved command patterns as comma-separated string. */
     suspend fun setTermuxPreApprovedPatterns(patterns: String)
 
+    /** Toggles the legacy PRoot Browser plugin flag. */
+    suspend fun setProotBrowserEnabled(enabled: Boolean)
+
+    /** Toggles the optional logged-in account sandbox (browser + desktop tools only). */
+    suspend fun setAccountSandboxEnabled(enabled: Boolean)
+
+    /** Sets the comma-separated navigation allowlist for the account sandbox. */
+    suspend fun setAccountSandboxAllowedDomains(domains: String)
+
+    /** Sets the rolling-hour mutating action limit for the account sandbox. */
+    suspend fun setAccountSandboxMaxActionsPerHour(max: Int)
+
+    /** Toggles the optional XFCE Linux desktop (linux_desktop tool only). */
+    suspend fun setLinuxDesktopEnabled(enabled: Boolean)
+
     /** Toggles external MCP tool loading. */
     suspend fun setMcpEnabled(enabled: Boolean)
 
@@ -968,5 +979,8 @@ interface SettingsRepository {
 
     /** Updates the JSON-serialized list of MCP server entries. */
     suspend fun setMcpServersJson(json: String)
+
+    /** Toggles the global proactive routines master switch. */
+    suspend fun setProactiveRoutinesEnabled(enabled: Boolean)
 
 }

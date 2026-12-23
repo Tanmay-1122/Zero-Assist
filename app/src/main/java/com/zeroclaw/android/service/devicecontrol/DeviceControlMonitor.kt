@@ -154,4 +154,5 @@ fun DeviceAction.toHumanDescription(): String = when (this) {
     is DeviceAction.Wait -> "Waiting ${millis}ms"
     is DeviceAction.ShareFile -> "Sharing file $uri"
     is DeviceAction.Done -> "Completed: $message"
+    is DeviceAction.Failed -> "Planner failed: $message"
 }

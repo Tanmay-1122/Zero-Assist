@@ -31,6 +31,9 @@ enum class KeyStatus {
  * @property status Current validation status of the key.
  * @property refreshToken OAuth refresh token; empty for static API keys.
  * @property expiresAt Epoch milliseconds when the access token expires; 0 means never.
+ * @property isActive Whether this key is the credential the daemon uses for its
+ *   provider. At most one key per provider is active; other stored keys are
+ *   standbys that can be switched to at any time.
  */
 data class ApiKey(
     val id: String,
@@ -41,6 +44,7 @@ data class ApiKey(
     val status: KeyStatus = KeyStatus.ACTIVE,
     val refreshToken: String = "",
     val expiresAt: Long = 0L,
+    val isActive: Boolean = false,
 )
 
 /** Buffer time before actual expiry to trigger a refresh (5 minutes). */

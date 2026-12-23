@@ -29,6 +29,9 @@ class ProotHandle internal constructor(
 ) {
     fun isCancelled(): Boolean = cancelled.get()
 
+    /** True while the underlying proot process is still alive. */
+    fun isAlive(): Boolean = process.isAlive
+
     fun cancel() {
         cancelled.set(true)
         runCatching { process.inputStream.close() }
@@ -76,6 +79,14 @@ class ProotExecutor(
     private val rootfsPath: String,
     private val homePath: String,
     private val tmpPath: String,
+    /**
+     * Additional host-to-guest bind mounts.
+     *
+     * Used by the account sandbox to expose an authenticated browser profile
+     * only to the account supervisor invocation. The regular sandbox executor
+     * never receives these binds, so `sandbox_execute` cannot read cookies.
+     */
+    private val extraBinds: List<Pair<String, String>> = emptyList(),
 ) {
 
     /** Handle to the most recently spawned process, if any. */
@@ -206,7 +217,7 @@ class ProotExecutor(
     }
 
     private fun buildProcessArgs(command: String, workingDir: String): Array<String> {
-        val prootArgs = arrayOf(
+        val prootArgs = mutableListOf(
             prootPath,
             "--rootfs=$rootfsPath",
             "--bind=/dev",
@@ -214,15 +225,21 @@ class ProotExecutor(
             "--bind=/sys",
             "--bind=$homePath:/root",
             "--bind=$tmpPath:/tmp",
+        )
+        for ((hostPath, guestPath) in extraBinds) {
+            if (hostPath.isBlank() || !guestPath.startsWith("/")) continue
+            prootArgs += "--bind=$hostPath:$guestPath"
+        }
+        prootArgs += listOf(
             "-0",
             "-w", workingDir,
             "/bin/sh", "-c", command,
         )
         val linker = ANDROID_LINKER
         return if (linker != null) {
-            arrayOf(linker, *prootArgs)
+            arrayOf(linker, *prootArgs.toTypedArray())
         } else {
-            prootArgs
+            prootArgs.toTypedArray()
         }
     }
 

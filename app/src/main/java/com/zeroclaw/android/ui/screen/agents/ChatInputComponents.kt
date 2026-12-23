@@ -6,6 +6,7 @@
 
 package com.zeroclaw.android.ui.screen.agents
 
+import androidx.compose.animation.AnimatedVisibility
 import androidx.compose.foundation.background
 import androidx.compose.foundation.border
 import androidx.compose.foundation.clickable
@@ -39,6 +40,7 @@ import androidx.compose.material3.Text
 import androidx.compose.runtime.Composable
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
+import androidx.compose.ui.draw.clip
 import androidx.compose.ui.focus.FocusRequester
 import androidx.compose.ui.focus.focusRequester
 import androidx.compose.ui.graphics.Color
@@ -47,10 +49,30 @@ import androidx.compose.ui.text.input.ImeAction
 import androidx.compose.ui.text.input.KeyboardType
 import androidx.compose.ui.unit.dp
 import com.zeroclaw.android.model.Agent
+import com.zeroclaw.android.ui.component.AnsweringBanner
+import com.zeroclaw.android.ui.component.ProcessedImageThumbnail
 import com.zeroclaw.android.ui.theme.zeroAssistOutlinedTextFieldColors
 
 /**
  * Chat input bar with inline @mention suggestions.
+ *
+ * @param userInput Current composer text.
+ * @param onInputChange Invoked with the new composer text on every edit.
+ * @param onSendMessage Invoked when the user sends the composer contents.
+ * @param onAttachImages Opens the image picker.
+ * @param activeAgents Agents eligible for @mention suggestions.
+ * @param selectedMentionTarget The currently selected mention target, if any.
+ * @param onMentionSelected Invoked when the user picks an @mention suggestion.
+ * @param onClearMention Removes the selected mention target.
+ * @param hasImages Whether images are attached to the next message.
+ * @param focusRequester Optional requester attached to the text field.
+ * @param modifier Modifier applied to the outer surface.
+ * @param placeholder Text shown when the field is empty.
+ * @param answerModeQuestion When non-null, the composer is answering this
+ *   delegated question: an [AnsweringBanner] is shown above the field and the
+ *   host is expected to route sends to `onSubmitQuestionCustom` instead of a
+ *   normal chat message.
+ * @param onCancelAnswerMode Dismisses delegated answer mode without sending.
  */
 @Composable
 fun ChatInputBar(
@@ -62,11 +84,15 @@ fun ChatInputBar(
     selectedMentionTarget: Agent?,
     onMentionSelected: (Agent) -> Unit,
     onClearMention: () -> Unit,
+    hasImages: Boolean = false,
     focusRequester: FocusRequester? = null,
     modifier: Modifier = Modifier,
+    placeholder: String = "Type @ to mention an agent",
+    answerModeQuestion: String? = null,
+    onCancelAnswerMode: () -> Unit = {},
 ) {
     val mentionQuery = findTrailingMentionQuery(userInput)
-    val canSend = userInput.isNotBlank()
+    val canSend = userInput.isNotBlank() || hasImages
     val mentionSuggestions =
         if (mentionQuery == null) {
             emptyList()
@@ -91,6 +117,20 @@ fun ChatInputBar(
         Column(
             modifier = Modifier.fillMaxWidth(),
         ) {
+            val answeringQuestion = answerModeQuestion
+            AnimatedVisibility(visible = answeringQuestion != null) {
+                if (answeringQuestion != null) {
+                    AnsweringBanner(
+                        questionText = answeringQuestion,
+                        onCancel = onCancelAnswerMode,
+                        modifier =
+                            Modifier
+                                .padding(start = 12.dp, end = 12.dp, top = 12.dp)
+                                .fillMaxWidth(),
+                    )
+                }
+            }
+
             if (selectedMentionTarget != null) {
                 MentionTargetChip(
                     agent = selectedMentionTarget,
@@ -133,7 +173,7 @@ fun ChatInputBar(
                 OutlinedTextField(
                     value = userInput,
                     onValueChange = onInputChange,
-                    placeholder = { Text("Type @ to mention an agent") },
+                    placeholder = { Text(placeholder) },
                     modifier =
                         Modifier
                             .weight(1f)
@@ -358,10 +398,11 @@ fun PendingImagesStrip(
                     ),
                 contentAlignment = Alignment.Center,
             ) {
-                Text(
-                    "${image.width}×${image.height}",
-                    style = MaterialTheme.typography.labelSmall,
-                    color = MaterialTheme.colorScheme.onSurfaceVariant,
+                ProcessedImageThumbnail(
+                    image = image,
+                    modifier = Modifier
+                        .size(60.dp)
+                        .clip(RoundedCornerShape(12.dp)),
                 )
                 IconButton(
                     onClick = { onRemoveImage(index) },

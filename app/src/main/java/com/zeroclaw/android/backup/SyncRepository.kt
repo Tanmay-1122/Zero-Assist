@@ -12,6 +12,8 @@ import com.zeroclaw.android.data.local.dao.PluginDao
 import com.zeroclaw.android.data.local.entity.AgentEntity
 import com.zeroclaw.android.data.local.entity.ConnectedChannelEntity
 import com.zeroclaw.android.data.local.entity.PluginEntity
+import com.zeroclaw.android.data.repository.KEY_COMPOSIO_ACCOUNT
+import com.zeroclaw.android.data.repository.KEY_COMPOSIO_ENABLED
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.StateFlow
@@ -241,6 +243,9 @@ class SyncRepository(
 
             val rawPrefs = settingsDataStore.data.first()
             val settings: Map<String, String> = rawPrefs.asMap()
+                // An account login is device-local. Restoring its switch on a different
+                // phone could enable an unrelated, previously saved project key.
+                .filterKeys { it != KEY_COMPOSIO_ACCOUNT && (it != KEY_COMPOSIO_ENABLED || rawPrefs[KEY_COMPOSIO_ACCOUNT] != true) }
                 .mapKeys { it.key.name }
                 .mapValues { it.value.toString() }
 
@@ -410,7 +415,10 @@ class SyncRepository(
      * Restores user settings from backup with type conversion.
      */
     private suspend fun restoreSettingsFromBackup(backupData: BackupData) {
+        val deviceAccount = settingsDataStore.data.first()[KEY_COMPOSIO_ACCOUNT] == true
         backupData.settings.forEach { (keyName, value) ->
+            if (keyName == KEY_COMPOSIO_ACCOUNT.name) return@forEach
+            if (keyName == KEY_COMPOSIO_ENABLED.name && deviceAccount) return@forEach
             restoreSingleSetting(context, keyName, value)
         }
     }

@@ -47,6 +47,8 @@ class VoiceWakeupStartupCoordinator(
 
     override fun onStart(owner: LifecycleOwner) {
         reconcileJob?.cancel()
+        // An accepted start is not a running-service guarantee. Recheck on each visible session.
+        serviceStartRequested = false
         reconcileJob =
             scope.launch(dispatcher) {
                 var detectorStatusJob: Job? = null
@@ -123,6 +125,7 @@ class VoiceWakeupStartupCoordinator(
                     status = status,
                     hasRecordAudioPermission =
                         voiceWakeupServiceController.hasRecordAudioPermission(),
+                    notificationsAllowed = voiceWakeupServiceController.canShowNotifications(),
                 )
         ) {
             VoiceWakeupForegroundStartDecision.Ready -> {
@@ -136,6 +139,7 @@ class VoiceWakeupStartupCoordinator(
                         }
                         is VoiceWakeupServiceCommandResult.Failed -> {
                             serviceStartRequested = false
+                            voiceWakeupDetector.reportStartFailure(result.message)
                             VoiceWakeupStartupReconcileResult.StartFailed(result.message)
                         }
                     }
@@ -144,6 +148,7 @@ class VoiceWakeupStartupCoordinator(
             is VoiceWakeupForegroundStartDecision.Blocked -> {
                 voiceWakeupServiceController.stopWakeup()
                 serviceStartRequested = false
+                voiceWakeupDetector.reportStartFailure(decision.message)
                 VoiceWakeupStartupReconcileResult.Blocked(decision.message)
             }
         }

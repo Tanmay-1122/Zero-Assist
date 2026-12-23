@@ -31,12 +31,14 @@ sealed interface TerminalBlock {
      * @property timestamp Epoch milliseconds when the entry was created.
      * @property text The raw text the user entered.
      * @property imageNames Display names of images attached to this input.
+     * @property imageUris Persisted URIs of images attached to this input.
      */
     data class Input(
         override val id: Long,
         override val timestamp: Long,
         val text: String,
         val imageNames: List<String> = emptyList(),
+        val imageUris: List<String> = emptyList(),
     ) : TerminalBlock
 
     /**

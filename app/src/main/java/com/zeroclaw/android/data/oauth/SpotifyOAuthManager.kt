@@ -10,9 +10,6 @@ import java.io.IOException
 import java.net.HttpURLConnection
 import java.net.URL
 import java.net.URLEncoder
-import java.security.MessageDigest
-import java.security.SecureRandom
-import java.util.Base64
 import kotlinx.coroutines.CoroutineDispatcher
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.withContext
@@ -30,8 +27,6 @@ object SpotifyOAuthManager {
     private const val TOKEN_URL = "https://accounts.spotify.com/api/token"
     private const val REDIRECT_URI_BASE = "http://127.0.0.1"
     private const val REDIRECT_PATH = "/auth/callback"
-    private const val CODE_VERIFIER_BYTE_LENGTH = 64
-    private const val STATE_NONCE_BYTE_LENGTH = 24
     private const val CONNECT_TIMEOUT_MS = 10_000
     private const val READ_TIMEOUT_MS = 15_000
     private const val MILLIS_PER_SECOND = 1000L
@@ -47,23 +42,7 @@ object SpotifyOAuthManager {
         )
 
     /** Generates a fresh PKCE verifier, challenge, and CSRF state nonce. */
-    fun generatePkceState(): PkceState {
-        val verifierBytes = ByteArray(CODE_VERIFIER_BYTE_LENGTH)
-        SecureRandom().nextBytes(verifierBytes)
-        val codeVerifier = base64UrlEncode(verifierBytes)
-
-        val digest = MessageDigest.getInstance("SHA-256").digest(codeVerifier.toByteArray())
-        val codeChallenge = base64UrlEncode(digest)
-
-        val stateBytes = ByteArray(STATE_NONCE_BYTE_LENGTH)
-        SecureRandom().nextBytes(stateBytes)
-
-        return PkceState(
-            codeVerifier = codeVerifier,
-            codeChallenge = codeChallenge,
-            state = base64UrlEncode(stateBytes),
-        )
-    }
+    fun generatePkceState(): PkceState = PkceState.generate()
 
     /**
      * Builds the Spotify authorization URL to open in a Custom Tab.
@@ -186,12 +165,6 @@ object SpotifyOAuthManager {
         URLEncoder
             .encode(value, Charsets.UTF_8.name())
             .replace("+", "%20")
-
-    private fun base64UrlEncode(bytes: ByteArray): String =
-        Base64
-            .getUrlEncoder()
-            .withoutPadding()
-            .encodeToString(bytes)
 
     private const val FORM_CONTENT_TYPE = "application/x-www-form-urlencoded"
     private val HTTP_OK_RANGE = 200..299

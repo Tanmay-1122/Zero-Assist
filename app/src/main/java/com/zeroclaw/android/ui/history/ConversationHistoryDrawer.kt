@@ -74,6 +74,7 @@ import androidx.lifecycle.compose.collectAsStateWithLifecycle
 import androidx.lifecycle.viewmodel.compose.viewModel
 import com.zeroclaw.android.model.ConversationEntry
 import com.zeroclaw.android.ui.theme.ZeroAssistTheme
+import com.zeroclaw.android.util.LocalPowerSaveMode
 import kotlinx.coroutines.launch
 
 @OptIn(ExperimentalMaterial3Api::class)
@@ -94,71 +95,80 @@ fun ConversationHistoryDrawerHost(
     ModalNavigationDrawer(
         drawerState = drawerState,
         drawerContent = {
-            val groupedHistory by historyViewModel.groupedHistory.collectAsStateWithLifecycle()
-            val starredEntries by historyViewModel.starredEntries.collectAsStateWithLifecycle()
-            val selectedAgents by historyViewModel.selectedAgents.collectAsStateWithLifecycle()
-            val startDateMillis by historyViewModel.startDateMillis.collectAsStateWithLifecycle()
-            val endDateMillis by historyViewModel.endDateMillis.collectAsStateWithLifecycle()
-            val availableAgents by historyViewModel.availableAgents.collectAsStateWithLifecycle()
+            // ModalNavigationDrawer composes drawerContent even while closed.
+            // Defer observing history flows and building the drawer list until
+            // the drawer is actually opening/open so background message writes
+            // never recompose an invisible history list.
+            val isFullyClosed =
+                drawerState.currentValue == androidx.compose.material3.DrawerValue.Closed &&
+                    drawerState.targetValue == androidx.compose.material3.DrawerValue.Closed
+            if (!isFullyClosed) {
+                val groupedHistory by historyViewModel.groupedHistory.collectAsStateWithLifecycle()
+                val starredEntries by historyViewModel.starredEntries.collectAsStateWithLifecycle()
+                val selectedAgents by historyViewModel.selectedAgents.collectAsStateWithLifecycle()
+                val startDateMillis by historyViewModel.startDateMillis.collectAsStateWithLifecycle()
+                val endDateMillis by historyViewModel.endDateMillis.collectAsStateWithLifecycle()
+                val availableAgents by historyViewModel.availableAgents.collectAsStateWithLifecycle()
 
-            ModalDrawerSheet(
-                modifier =
-                    Modifier
-                        .width(320.dp)
-                        .fillMaxHeight(),
-                drawerContainerColor = MaterialTheme.colorScheme.surface,
-            ) {
-                ConversationHistoryDrawerContent(
-                    groupedHistory = groupedHistory,
-                    starredEntries = starredEntries,
-                    selectedAgents = selectedAgents,
-                    hasDateFilter = startDateMillis != null || endDateMillis != null,
-                    onNewChat = {
-                        onNewChat()
-                        scope.launch { drawerState.close() }
-                    },
-                    onOpenAgentFilter = { showAgentFilterSheet = true },
-                    onOpenDateFilter = { showDateFilterSheet = true },
-                    onEntrySelected = { entry ->
-                        onOpenConversation(entry.id)
-                        scope.launch { drawerState.close() }
-                    },
-                    onStarConversation = historyViewModel::starConversation,
-                    onUnstarConversation = historyViewModel::unstarConversation,
-                    onOpenSettings = {
-                        onOpenSettings()
-                        scope.launch { drawerState.close() }
-                    },
-                )
-            }
+                ModalDrawerSheet(
+                    modifier =
+                        Modifier
+                            .width(320.dp)
+                            .fillMaxHeight(),
+                    drawerContainerColor = MaterialTheme.colorScheme.surface,
+                ) {
+                    ConversationHistoryDrawerContent(
+                        groupedHistory = groupedHistory,
+                        starredEntries = starredEntries,
+                        selectedAgents = selectedAgents,
+                        hasDateFilter = startDateMillis != null || endDateMillis != null,
+                        onNewChat = {
+                            onNewChat()
+                            scope.launch { drawerState.close() }
+                        },
+                        onOpenAgentFilter = { showAgentFilterSheet = true },
+                        onOpenDateFilter = { showDateFilterSheet = true },
+                        onEntrySelected = { entry ->
+                            onOpenConversation(entry.id)
+                            scope.launch { drawerState.close() }
+                        },
+                        onStarConversation = historyViewModel::starConversation,
+                        onUnstarConversation = historyViewModel::unstarConversation,
+                        onOpenSettings = {
+                            onOpenSettings()
+                            scope.launch { drawerState.close() }
+                        },
+                    )
+                }
 
-            if (showAgentFilterSheet) {
-                AgentFilterBottomSheet(
-                    availableAgents = availableAgents,
-                    selectedAgents = selectedAgents,
-                    onToggleAgent = historyViewModel::toggleAgentFilter,
-                    onClear = {
-                        historyViewModel.clearAgentFilters()
-                        showAgentFilterSheet = false
-                    },
-                    onDismiss = { showAgentFilterSheet = false },
-                )
-            }
+                if (showAgentFilterSheet) {
+                    AgentFilterBottomSheet(
+                        availableAgents = availableAgents,
+                        selectedAgents = selectedAgents,
+                        onToggleAgent = historyViewModel::toggleAgentFilter,
+                        onClear = {
+                            historyViewModel.clearAgentFilters()
+                            showAgentFilterSheet = false
+                        },
+                        onDismiss = { showAgentFilterSheet = false },
+                    )
+                }
 
-            if (showDateFilterSheet) {
-                DateRangeFilterBottomSheet(
-                    initialStartDateMillis = startDateMillis,
-                    initialEndDateMillis = endDateMillis,
-                    onApply = { start, end ->
-                        historyViewModel.setDateRange(start, end)
-                        showDateFilterSheet = false
-                    },
-                    onClear = {
-                        historyViewModel.clearDateRange()
-                        showDateFilterSheet = false
-                    },
-                    onDismiss = { showDateFilterSheet = false },
-                )
+                if (showDateFilterSheet) {
+                    DateRangeFilterBottomSheet(
+                        initialStartDateMillis = startDateMillis,
+                        initialEndDateMillis = endDateMillis,
+                        onApply = { start, end ->
+                            historyViewModel.setDateRange(start, end)
+                            showDateFilterSheet = false
+                        },
+                        onClear = {
+                            historyViewModel.clearDateRange()
+                            showDateFilterSheet = false
+                        },
+                        onDismiss = { showDateFilterSheet = false },
+                    )
+                }
             }
         },
         modifier = modifier,
@@ -562,16 +572,22 @@ private fun EmptyHistoryText(text: String) {
 
 @Composable
 private fun PendingTitlePlaceholder() {
-    val transition = rememberInfiniteTransition(label = "history-title-placeholder")
-    val alpha by transition.animateFloat(
-        initialValue = 0.45f,
-        targetValue = 0.9f,
-        animationSpec = infiniteRepeatable(
-            animation = tween(durationMillis = 900),
-            repeatMode = RepeatMode.Reverse,
-        ),
-        label = "history-title-placeholder-alpha",
-    )
+    val alpha =
+        if (LocalPowerSaveMode.current) {
+            0.65f
+        } else {
+            val transition = rememberInfiniteTransition(label = "history-title-placeholder")
+            val animated by transition.animateFloat(
+                initialValue = 0.45f,
+                targetValue = 0.9f,
+                animationSpec = infiniteRepeatable(
+                    animation = tween(durationMillis = 900),
+                    repeatMode = RepeatMode.Reverse,
+                ),
+                label = "history-title-placeholder-alpha",
+            )
+            animated
+        }
 
     Box(
         modifier =

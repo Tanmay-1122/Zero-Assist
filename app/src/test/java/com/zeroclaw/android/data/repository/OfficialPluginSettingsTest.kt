@@ -43,6 +43,12 @@ class OfficialPluginSettingsTest {
             assertTrue(settings.composioEnabled)
             assertTrue(settings.sharedFolderEnabled)
             assertTrue(settings.workflowFolderEnabled)
+            assertTrue(settings.linuxSandboxEnabled)
+            assertTrue(settings.googleWorkspaceEnabled)
+            assertTrue(settings.termuxEnabled)
+            assertTrue(settings.prootBrowserEnabled)
+            assertTrue(settings.accountSandboxEnabled)
+            assertTrue(settings.linuxDesktopEnabled)
         }
 
 }

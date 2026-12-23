@@ -6,12 +6,15 @@
 
 package com.zeroclaw.android.service
 
+import android.media.AudioManager
 import com.zeroclaw.android.model.VoiceModel
 import com.zeroclaw.android.model.VoiceModelSource
 import com.zeroclaw.android.model.VoiceModelStatus
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.flow.StateFlow
+import kotlinx.coroutines.flow.first
 import kotlinx.coroutines.withContext
+import kotlinx.coroutines.withTimeoutOrNull
 
 /** Offline voice selected by the platform/local speech output driver. */
 data class LocalSpeechOutputVoice(
@@ -60,13 +63,15 @@ interface LocalSpeechOutputDriver {
 }
 
 /**
- * Popup-scoped speech output adapter.
+ * Speech output for assistant replies and previews.
  *
  * This adapter enforces the app's local-first voice contract before delegating
  * to a platform or model-backed driver. It must not call cloud TTS endpoints.
  */
 class LocalSpeechOutputAdapter(
     private val driver: LocalSpeechOutputDriver,
+    private val audioManager: AudioManager? = null,
+    private val phoneVoiceStatus: StateFlow<LocalSpeechEngineStatus>? = null,
 ) : LocalSpeechSynthesizer {
     override val status: StateFlow<LocalSpeechEngineStatus> = driver.status
 
@@ -118,7 +123,9 @@ class LocalSpeechOutputAdapter(
         )
         val result =
             withContext(Dispatchers.IO) {
-                driver.speak(normalizedText, outputVoice, trace)
+                withAssistantAudioFocus(audioManager, capture = false) {
+                    driver.speak(normalizedText, outputVoice, trace)
+                }
             }
         if (result is SpeechSynthesisResult.Failed) {
             trace.markOnce("tts_synthesis_failed", result.message)
@@ -145,6 +152,10 @@ class LocalSpeechOutputAdapter(
 
     private suspend fun resolveReadyOutputVoice(voice: VoiceModel): LocalSpeechOutputVoice? =
         withContext(Dispatchers.IO) {
+            // A quick local answer can arrive before the phone's TTS service binds.
+            if (voice.id == LocalVoiceCatalogRepository.PHONE_VOICE_ID && phoneVoiceStatus != null) {
+                withTimeoutOrNull(2_000) { phoneVoiceStatus.first { it != LocalSpeechEngineStatus.Initializing } }
+            }
             readyOutputVoice(voice)
         }
 

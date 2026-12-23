@@ -7,6 +7,7 @@
 package com.zeroclaw.android.service
 
 import android.content.Context
+import android.media.AudioAttributes
 import android.os.Bundle
 import android.speech.tts.TextToSpeech
 import android.speech.tts.UtteranceProgressListener
@@ -24,6 +25,7 @@ import kotlinx.coroutines.suspendCancellableCoroutine
 /** Android TextToSpeech driver that allows only phone-local/offline voices. */
 class AndroidLocalSpeechOutputDriver(
     context: Context,
+    private val onPhoneVoice: (String?) -> Unit = {},
 ) : LocalSpeechOutputDriver {
     private val appContext = context.applicationContext
     private val voiceCache = ConcurrentHashMap<String, Voice>()
@@ -119,12 +121,16 @@ class AndroidLocalSpeechOutputDriver(
             return
         }
 
-        val offlineEnglishVoices =
-            engine.voices.orEmpty().filter { voice ->
-                !voice.isNetworkConnectionRequired && voice.locale.language == "en"
-            }
+        engine.setAudioAttributes(
+            AudioAttributes.Builder().setUsage(AudioAttributes.USAGE_ASSISTANT)
+                .setContentType(AudioAttributes.CONTENT_TYPE_SPEECH).build(),
+        )
+        val region = Locale.getDefault().country
+        val english = if (region.isEmpty()) Locale.ENGLISH else Locale.forLanguageTag("en-$region")
+        val best = bestOfflineVoice(engine.voices.orEmpty(), english)
+        onPhoneVoice(best?.locale?.toLanguageTag())
         _status.value =
-            if (offlineEnglishVoices.isEmpty()) {
+            if (best == null) {
                 LocalSpeechEngineStatus.MissingModel
             } else {
                 LocalSpeechEngineStatus.Ready
@@ -135,18 +141,7 @@ class AndroidLocalSpeechOutputDriver(
         engine: TextToSpeech,
         locale: Locale,
     ): Voice? {
-        val offlineVoices =
-            engine.voices.orEmpty().filter { voice ->
-                !voice.isNetworkConnectionRequired &&
-                    voice.locale.language.equals(locale.language, ignoreCase = true)
-            }
-        if (offlineVoices.isEmpty()) {
-            return null
-        }
-        val requestedTag = locale.toLanguageTag()
-        return offlineVoices.firstOrNull { voice ->
-            voice.locale.toLanguageTag().equals(requestedTag, ignoreCase = true)
-        } ?: offlineVoices.first()
+        return bestOfflineVoice(engine.voices.orEmpty(), locale)
     }
 
     private fun prepareAndroidVoice(
@@ -157,7 +152,7 @@ class AndroidLocalSpeechOutputDriver(
             voiceCache[voice.id]
                 ?: engine.voices?.firstOrNull { it.name == voice.id }
                 ?: return SpeechSynthesisResult.Failed("Offline Android TTS voice is unavailable.")
-        if (androidVoice.isNetworkConnectionRequired) {
+        if (!androidVoice.installedOffline()) {
             return SpeechSynthesisResult.Failed(
                 "Network-backed Android TTS voices are blocked in local voice mode.",
             )
@@ -246,7 +241,21 @@ class AndroidLocalSpeechOutputDriver(
 
     companion object {
         const val ANDROID_TTS_URI_PREFIX = "android-tts://"
-        private const val LOCAL_ANDROID_TTS_SPEECH_RATE = 1.02f
-        private const val LOCAL_ANDROID_TTS_PITCH = 0.93f
+        private const val LOCAL_ANDROID_TTS_SPEECH_RATE = .98f
+        private const val LOCAL_ANDROID_TTS_PITCH = 1f
     }
 }
+
+private fun Voice.installedOffline() =
+    !isNetworkConnectionRequired && features?.contains(TextToSpeech.Engine.KEY_FEATURE_NOT_INSTALLED) != true
+
+/** Engines return an unordered set. Prefer the requested accent and highest installed quality. */
+internal fun bestOfflineVoice(voices: Collection<Voice>, locale: Locale): Voice? =
+    voices.asSequence()
+        .filter { it.installedOffline() && it.locale.language == locale.language }
+        .minWithOrNull(
+            compareByDescending<Voice> { it.locale.country == locale.country }
+                .thenByDescending { it.quality }
+                .thenBy { it.latency }
+                .thenBy { it.name },
+        )

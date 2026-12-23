@@ -52,6 +52,7 @@ import androidx.lifecycle.compose.collectAsStateWithLifecycle
 import androidx.lifecycle.viewmodel.compose.viewModel
 import com.zeroclaw.android.model.ChannelType
 import com.zeroclaw.android.model.ConnectedChannel
+import com.zeroclaw.android.ui.component.ChannelIcon
 import com.zeroclaw.android.ui.component.EmptyState
 import com.zeroclaw.android.ui.component.setup.ChannelSelectionGrid
 
@@ -63,6 +64,9 @@ private const val ROW_PADDING_DP = 16
 
 /** Icon-to-text spacing in dp. */
 private const val ICON_TEXT_SPACING_DP = 12
+
+/** Channel logo size in dp. */
+private const val CHANNEL_ICON_SIZE_DP = 32
 
 /** Item vertical spacing in dp. */
 private const val ITEM_SPACING_DP = 8
@@ -206,10 +210,9 @@ private fun ChannelListItem(
             modifier = Modifier.padding(ROW_PADDING_DP.dp),
             verticalAlignment = Alignment.CenterVertically,
         ) {
-            Icon(
-                imageVector = Icons.Outlined.Forum,
-                contentDescription = null,
-                tint = MaterialTheme.colorScheme.primary,
+            ChannelIcon(
+                type = channel.type,
+                size = CHANNEL_ICON_SIZE_DP.dp,
             )
             Spacer(modifier = Modifier.width(ICON_TEXT_SPACING_DP.dp))
             Column(modifier = Modifier.weight(1f)) {

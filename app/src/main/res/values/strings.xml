@@ -14,4 +14,9 @@
     <string name="notification_status_error">Error</string>
 
     <string name="device_control_accessibility_description">Screen reading and touch simulation for AI-driven phone automation. Enabled when you activate the Device Control plugin.</string>
+
+    <string name="routine_notification_channel_name">Routine Results</string>
+    <string name="routine_notification_channel_description">Notifications when proactive routines finish</string>
+    <string name="routine_notification_action_view">View run</string>
+    <string name="routine_notification_action_disable">Disable routine</string>
 </resources>

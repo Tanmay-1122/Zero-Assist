@@ -8,20 +8,22 @@ package com.zeroclaw.android.ui.screen.dashboard
 
 import android.content.res.Configuration
 import androidx.compose.animation.AnimatedVisibility
+import androidx.compose.animation.EnterTransition
+import androidx.compose.animation.ExitTransition
 import androidx.compose.animation.core.tween
 import androidx.compose.animation.fadeIn
 import androidx.compose.animation.slideInVertically
 import androidx.compose.foundation.background
+import androidx.compose.foundation.border
+import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.Column
 import androidx.compose.foundation.layout.Row
 import androidx.compose.foundation.layout.Spacer
 import androidx.compose.foundation.layout.fillMaxWidth
-import androidx.compose.foundation.layout.height
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.size
 import androidx.compose.foundation.layout.width
-import androidx.compose.foundation.shape.CircleShape
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.rounded.WavingHand
@@ -32,12 +34,12 @@ import androidx.compose.runtime.Composable
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
-import androidx.compose.ui.graphics.Brush
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.tooling.preview.Preview
 import androidx.compose.ui.unit.dp
-import androidx.compose.ui.unit.sp
+import com.zeroclaw.android.ui.component.DashboardCard
 import com.zeroclaw.android.ui.theme.ZeroClawTheme
+import com.zeroclaw.android.util.LocalPowerSaveMode
 import java.time.LocalDate
 import java.time.format.DateTimeFormatter
 import java.util.Locale
@@ -45,10 +47,10 @@ import java.util.Locale
 /**
  * Dashboard welcome message shown on every app launch.
  *
- * Displays a greeting (e.g. "Good morning, Tanmay!") in a theme-aware
- * surface card with a date subtitle for context. The card tint comes from
- * the active [MaterialTheme] color scheme so text contrast stays correct in
- * both light and dark mode.
+ * Displays a greeting (e.g. "Good morning, Tanmay!") and today's date inside
+ * the same flat, hairline-bordered card language as the rest of the dashboard.
+ * Colors come from the active [MaterialTheme] color scheme so text contrast
+ * stays correct in both light and dark mode.
  */
 @Composable
 internal fun DashboardWelcomeMessage(
@@ -56,70 +58,59 @@ internal fun DashboardWelcomeMessage(
     greetingText: String,
     modifier: Modifier = Modifier,
 ) {
+    val isPowerSave = LocalPowerSaveMode.current
     AnimatedVisibility(
         visible = visible,
-        enter = fadeIn(tween(600)) + slideInVertically(tween(600)) { it / 3 },
+        enter =
+            if (isPowerSave) {
+                EnterTransition.None
+            } else {
+                fadeIn(tween(600)) + slideInVertically(tween(600)) { it / 3 }
+            },
+        exit = ExitTransition.None,
         modifier = modifier.fillMaxWidth(),
     ) {
-        val accent = MaterialTheme.colorScheme.primary
-        val tint = MaterialTheme.colorScheme.primaryContainer
-        val cardEnd = MaterialTheme.colorScheme.surfaceContainerHigh
-        Box(
-            modifier = Modifier
-                .fillMaxWidth()
-                .clip(RoundedCornerShape(14.dp))
-                .background(
-                    Brush.horizontalGradient(
-                        colors = listOf(
-                            tint.copy(alpha = 0.55f),
-                            cardEnd.copy(alpha = 0.9f),
-                        ),
-                    ),
-                ),
-        ) {
-            // Solid left accent bar
-            Box(
-                modifier = Modifier
-                    .width(3.dp)
-                    .matchParentSize()
-                    .background(accent),
-            )
+        DashboardCard(modifier = Modifier.fillMaxWidth()) {
             Row(
-                modifier = Modifier
-                    .fillMaxWidth()
-                    .padding(horizontal = 18.dp, vertical = 16.dp),
+                modifier =
+                    Modifier
+                        .fillMaxWidth()
+                        .padding(horizontal = 16.dp, vertical = 14.dp),
                 verticalAlignment = Alignment.CenterVertically,
             ) {
-                // Waving hand icon in a subtle badge
+                val iconShape = RoundedCornerShape(8.dp)
                 Box(
-                    modifier = Modifier
-                        .size(40.dp)
-                        .clip(CircleShape)
-                        .background(tint.copy(alpha = 0.55f)),
+                    modifier =
+                        Modifier
+                            .size(40.dp)
+                            .clip(iconShape)
+                            .background(MaterialTheme.colorScheme.primary.copy(alpha = 0.10f))
+                            .border(
+                                width = 1.dp,
+                                color = MaterialTheme.colorScheme.primary.copy(alpha = 0.20f),
+                                shape = iconShape,
+                            ),
                     contentAlignment = Alignment.Center,
                 ) {
                     Icon(
                         imageVector = Icons.Rounded.WavingHand,
                         contentDescription = null,
-                        tint = MaterialTheme.colorScheme.onPrimaryContainer,
-                        modifier = Modifier.size(22.dp),
+                        tint = MaterialTheme.colorScheme.primary,
+                        modifier = Modifier.size(20.dp),
                     )
                 }
                 Spacer(Modifier.width(14.dp))
-                Column {
+                Column(verticalArrangement = Arrangement.spacedBy(3.dp)) {
                     Text(
                         text = greetingText,
-                        style = MaterialTheme.typography.titleLarge.copy(
-                            fontWeight = FontWeight.Bold,
-                            letterSpacing = (-0.3).sp,
-                        ),
+                        style = MaterialTheme.typography.titleLarge,
                         color = MaterialTheme.colorScheme.onSurface,
+                        fontWeight = FontWeight.SemiBold,
                     )
-                    Spacer(Modifier.height(3.dp))
                     Text(
                         text = buildDateSubtitle(),
                         style = MaterialTheme.typography.bodySmall,
-                        color = MaterialTheme.colorScheme.onSurfaceVariant.copy(alpha = 0.65f),
+                        color = MaterialTheme.colorScheme.onSurfaceVariant,
                     )
                 }
             }

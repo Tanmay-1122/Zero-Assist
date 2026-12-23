@@ -8,8 +8,10 @@ package com.zeroclaw.android.service
 
 import android.content.Intent
 
-/** Maps Android intents that should open the local voice assistant popup. */
+/** Maps Android intents that should open the assistant screen. */
 object VoiceAssistantIntentRouter {
+    const val ACTION_OPEN_VOICE_SETTINGS =
+        "com.zeroclaw.android.action.OPEN_VOICE_SETTINGS"
     const val ACTION_OPEN_VOICE_ASSISTANT =
         "com.zeroclaw.android.action.OPEN_VOICE_ASSISTANT"
     const val EXTRA_OPEN_VOICE_ASSISTANT =

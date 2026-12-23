@@ -30,11 +30,10 @@ import kotlinx.coroutines.flow.asStateFlow
 import kotlinx.coroutines.flow.callbackFlow
 
 /**
- * Android STT driver for the assistant popup.
+ * Android STT driver for the assistant screen.
  *
- * Popup dictation can opt into the installed system recognizer for better
- * one-shot accuracy. Strict local consumers, such as wake-word detection, keep
- * the on-device/offline preference.
+ * Only for explicit manual dictation. EXTRA_PREFER_OFFLINE is advisory and
+ * this driver must never receive wake or enrollment audio.
  */
 class AndroidOnDeviceSpeechRecognizer(
     context: Context,
@@ -44,8 +43,10 @@ class AndroidOnDeviceSpeechRecognizer(
     private val audioManager = appContext.getSystemService(AudioManager::class.java)
     private val appOpsManager = appContext.getSystemService(AppOpsManager::class.java)
     private val _status = MutableStateFlow(resolveStatus())
+    private val _soundLevel = MutableStateFlow(0f)
 
     override val status = _status.asStateFlow()
+    override val soundLevel = _soundLevel.asStateFlow()
 
     @Volatile
     private var activeSession: ActiveRecognitionSession? = null
@@ -104,18 +105,21 @@ class AndroidOnDeviceSpeechRecognizer(
             }
             setActiveAudioFocus(audioFocusSession)
 
-            val languageTags = recognizerLanguageTags().iterator()
+            val languageTags = recognizerLanguageTags()
+            var languageIndex = 0
             var latestPartialTranscript = ""
             var speechBegan = false
-            var noSpeechRetryUsed = false
             var networkOfflineRetryUsed = false
+            var offlineOnlineFallbackUsed = false
+
+            fun currentLanguageTag(): String? = languageTags.getOrNull(languageIndex)
 
             fun startRecognizerAttempt(session: RecognitionSession): Boolean {
-                if (!languageTags.hasNext()) {
+                if (languageIndex !in languageTags.indices) {
                     session.recognizer.destroy()
                     return false
                 }
-                val languageTag = languageTags.next()
+                val languageTag = languageTags[languageIndex]
                 val recognizer = session.recognizer
                 val activeRecognitionSession =
                     ActiveRecognitionSession(
@@ -143,7 +147,10 @@ class AndroidOnDeviceSpeechRecognizer(
                             trace.markOnce("speech_begin")
                         }
 
-                        override fun onRmsChanged(rmsdB: Float) = Unit
+                        override fun onRmsChanged(rmsdB: Float) {
+                            if (!isCurrentSession(activeRecognitionSession)) return
+                            _soundLevel.value = normalizeSpeechRms(rmsdB)
+                        }
 
                         override fun onBufferReceived(buffer: ByteArray?) = Unit
 
@@ -151,6 +158,7 @@ class AndroidOnDeviceSpeechRecognizer(
                             if (!isCurrentSession(activeRecognitionSession)) return
                             Log.d(TAG, "Speech input ended")
                             trace.markOnce("speech_end")
+                            _soundLevel.value = 0f
                         }
 
                         override fun onError(error: Int) {
@@ -181,9 +189,40 @@ class AndroidOnDeviceSpeechRecognizer(
                             }
                             if (error.isLanguageAvailabilityError()) {
                                 releaseRecognizer(recognizer, cancel = false)
-                                val retryRecognizer = createRecognizer()
-                                if (retryRecognizer != null && startRecognizerAttempt(retryRecognizer)) {
-                                    return
+                                if (
+                                    shouldFallbackToOnlineAfterLanguageError(
+                                        preferOffline = session.preferOffline,
+                                        networkRecognitionEnabled = allowNetworkRecognition,
+                                        fallbackAlreadyUsed = offlineOnlineFallbackUsed,
+                                    )
+                                ) {
+                                    offlineOnlineFallbackUsed = true
+                                    trace.mark(
+                                        "recognizer_online_fallback",
+                                        "language=${languageTag ?: "default"}",
+                                    )
+                                    val onlineRecognizer = createRecognizer(preferOffline = false)
+                                    if (
+                                        onlineRecognizer != null &&
+                                        startRecognizerAttempt(onlineRecognizer)
+                                    ) {
+                                        return
+                                    }
+                                }
+                                if (languageIndex + 1 < languageTags.size) {
+                                    languageIndex += 1
+                                    trace.mark(
+                                        "recognizer_next_language",
+                                        "language=${currentLanguageTag() ?: "default"}",
+                                    )
+                                    val nextRecognizer =
+                                        createRecognizer(preferOffline = session.preferOffline)
+                                    if (
+                                        nextRecognizer != null &&
+                                        startRecognizerAttempt(nextRecognizer)
+                                    ) {
+                                        return
+                                    }
                                 }
                             } else {
                                 releaseRecognizer(recognizer, cancel = false)
@@ -202,22 +241,10 @@ class AndroidOnDeviceSpeechRecognizer(
                                     "language=${languageTag ?: "default"}",
                                 )
                                 val retryRecognizer = createOfflineRetryRecognizer()
-                                if (retryRecognizer != null && startRecognizerAttempt(retryRecognizer)) {
-                                    return
-                                }
-                            }
-                            if (
-                                error == SpeechRecognizer.ERROR_NO_MATCH &&
-                                !speechBegan &&
-                                !noSpeechRetryUsed
-                            ) {
-                                noSpeechRetryUsed = true
-                                trace.mark(
-                                    "recognizer_no_speech_retry",
-                                    "count=1 language=${languageTag ?: "default"}",
-                                )
-                                val retryRecognizer = createRecognizer()
-                                if (retryRecognizer != null && startRecognizerAttempt(retryRecognizer)) {
+                                if (
+                                    retryRecognizer != null &&
+                                    startRecognizerAttempt(retryRecognizer)
+                                ) {
                                     return
                                 }
                             }
@@ -303,6 +330,7 @@ class AndroidOnDeviceSpeechRecognizer(
         }
 
     override fun stop() {
+        _soundLevel.value = 0f
         clearActiveRecognizer(RecognitionSessionState.StoppingByPopupClose)
         clearAudioFocus()
     }
@@ -342,12 +370,19 @@ class AndroidOnDeviceSpeechRecognizer(
         }
     }
 
-    private fun createRecognizer(): RecognitionSession? {
+    private fun createRecognizer(preferOffline: Boolean = true): RecognitionSession? {
         if (allowNetworkRecognition && SpeechRecognizer.isRecognitionAvailable(appContext)) {
-            Log.d(TAG, "Using configured default speech recognition service")
+            Log.d(
+                TAG,
+                if (preferOffline) {
+                    "Using configured speech recognition service with offline preference"
+                } else {
+                    "Using configured default speech recognition service"
+                },
+            )
             return RecognitionSession(
                 recognizer = SpeechRecognizer.createSpeechRecognizer(appContext),
-                preferOffline = false,
+                preferOffline = preferOffline,
             )
         }
         if (hasStrictOnDeviceRecognizer()) {
@@ -399,6 +434,7 @@ class AndroidOnDeviceSpeechRecognizer(
         if (session?.recognizer === recognizer) {
             session.state = RecognitionSessionState.Terminal
             activeSession = null
+            _soundLevel.value = 0f
         }
         if (cancel) {
             recognizer.cancel()
@@ -520,7 +556,6 @@ class AndroidOnDeviceSpeechRecognizer(
             }
             putExtra(RecognizerIntent.EXTRA_PARTIAL_RESULTS, true)
             putExtra(RecognizerIntent.EXTRA_MAX_RESULTS, MAX_TRANSCRIPT_RESULTS)
-            putExtra(RecognizerIntent.EXTRA_ENABLE_BIASING_DEVICE_CONTEXT, true)
             putStringArrayListExtra(
                 RecognizerIntent.EXTRA_BIASING_STRINGS,
                 assistantSpeechBiasingStrings(),
@@ -530,11 +565,12 @@ class AndroidOnDeviceSpeechRecognizer(
             putExtra(RecognizerIntent.EXTRA_SPEECH_INPUT_COMPLETE_SILENCE_LENGTH_MILLIS, DONE_MS)
             if (preferOffline) {
                 putExtra(RecognizerIntent.EXTRA_PREFER_OFFLINE, true)
-            } else {
+                putExtra(RecognizerIntent.EXTRA_ENABLE_BIASING_DEVICE_CONTEXT, true)
                 putExtra(
                     RecognizerIntent.EXTRA_ENABLE_FORMATTING,
                     RecognizerIntent.FORMATTING_OPTIMIZE_QUALITY,
                 )
+            } else {
                 if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.UPSIDE_DOWN_CAKE) {
                     val allowedLanguages = ArrayList(recognizerLanguageTags().filterNotNull())
                     putExtra(RecognizerIntent.EXTRA_ENABLE_LANGUAGE_DETECTION, true)
@@ -624,6 +660,15 @@ class AndroidOnDeviceSpeechRecognizer(
     }
 }
 
+/**
+ * Normalizes Android's [RecognitionListener.onRmsChanged] dB value (roughly -2..10)
+ * into a 0..1 loudness signal for waveform animations.
+ */
+internal fun normalizeSpeechRms(rmsdB: Float): Float {
+    if (!rmsdB.isFinite()) return 0f
+    return ((rmsdB + 2f) / 12f).coerceIn(0f, 1f)
+}
+
 internal fun appOpsModeName(mode: Int): String =
     when (mode) {
         AppOpsManager.MODE_ALLOWED -> "allowed"
@@ -675,6 +720,15 @@ internal fun shouldPromotePartialTranscriptAfterRecognizerError(
                 error == SpeechRecognizer.ERROR_NETWORK ||
                 error == SpeechRecognizer.ERROR_NETWORK_TIMEOUT
         )
+
+internal fun shouldFallbackToOnlineAfterLanguageError(
+    preferOffline: Boolean,
+    networkRecognitionEnabled: Boolean,
+    fallbackAlreadyUsed: Boolean,
+): Boolean =
+    preferOffline &&
+        networkRecognitionEnabled &&
+        !fallbackAlreadyUsed
 
 internal fun shouldRetryOfflineAfterNetworkError(
     error: Int,

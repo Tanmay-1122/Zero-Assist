@@ -36,17 +36,25 @@ import kotlin.math.sin
  */
 @Composable
 fun AnimatedMeshBackground() {
-    val infiniteTransition = rememberInfiniteTransition(label = "MeshTransition")
-    
-    val phase by infiniteTransition.animateFloat(
-        initialValue = 0f,
-        targetValue = 2f * Math.PI.toFloat(),
-        animationSpec = infiniteRepeatable(
-            animation = tween(TRANSITION_DURATION_MS, easing = LinearEasing),
-            repeatMode = RepeatMode.Restart
-        ),
-        label = "Phase"
-    )
+    val isPowerSave = com.zeroclaw.android.util.LocalPowerSaveMode.current
+    val infiniteTransition =
+        if (isPowerSave) null else rememberInfiniteTransition(label = "MeshTransition")
+
+    val phase =
+        if (infiniteTransition == null) {
+            0.85f
+        } else {
+            val animated by infiniteTransition.animateFloat(
+                initialValue = 0f,
+                targetValue = 2f * Math.PI.toFloat(),
+                animationSpec = infiniteRepeatable(
+                    animation = tween(TRANSITION_DURATION_MS, easing = LinearEasing),
+                    repeatMode = RepeatMode.Restart
+                ),
+                label = "Phase"
+            )
+            animated
+        }
 
     Canvas(modifier = Modifier.fillMaxSize()) {
         val width = size.width

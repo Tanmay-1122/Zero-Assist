@@ -97,4 +97,30 @@ class ApiKeysViewModelLogicTest {
             assertEquals("anthropic", settings.defaultProvider)
             assertEquals("claude-sonnet-4-6", settings.defaultModel)
         }
+
+    @Test
+    @DisplayName("keeps defaultProvider when sibling keys remain for the same provider")
+    fun `keeps defaultProvider when sibling keys remain for the same provider`() =
+        runTest {
+            val keyRepo = InMemoryApiKeyRepository()
+            val settingsRepo = TestSettingsRepository()
+            val primary = ApiKey(id = "1", provider = "anthropic", key = "sk-ant-oat01-x")
+            val sibling = ApiKey(id = "2", provider = "anthropic", key = "sk-ant-oat01-y")
+            keyRepo.save(primary)
+            keyRepo.save(sibling)
+            settingsRepo.setDefaultProvider("anthropic")
+            settingsRepo.setDefaultModel("claude-sonnet-4-6")
+
+            keyRepo.delete("1")
+
+            clearDefaultProviderIfNeeded(
+                deletedKey = primary,
+                keyRepo = keyRepo,
+                settingsRepo = settingsRepo,
+            )
+
+            val settings = settingsRepo.settings.first()
+            assertEquals("anthropic", settings.defaultProvider)
+            assertEquals("claude-sonnet-4-6", settings.defaultModel)
+        }
 }

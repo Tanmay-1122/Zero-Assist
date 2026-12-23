@@ -470,12 +470,13 @@ private fun MemoryFactDetailCard(
 }
 
 /**
- * Convert relevance score to color.
+ * Convert relevance score to a theme-aware color.
  */
+@Composable
 private fun relevanceToColor(relevance: Float): Color {
     return when {
-        relevance >= 0.8f -> Color.Green
-        relevance >= 0.5f -> Color.Yellow
-        else -> Color.Red
+        relevance >= 0.8f -> MaterialTheme.colorScheme.primary
+        relevance >= 0.5f -> MaterialTheme.colorScheme.tertiary
+        else -> MaterialTheme.colorScheme.error
     }
 }

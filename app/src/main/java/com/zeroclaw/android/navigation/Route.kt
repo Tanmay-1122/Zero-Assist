@@ -79,10 +79,12 @@ data object ApiKeysRoute
  * API key detail sub-screen.
  *
  * @property keyId Identifier of the key to edit, or null for adding a new key.
+ * @property providerId Provider to pre-select when adding a new key, or null.
  */
 @Serializable
 data class ApiKeyDetailRoute(
     val keyId: String? = null,
+    val providerId: String? = null,
 )
 
 /** Log viewer sub-screen. */
@@ -134,10 +136,6 @@ data object TunnelRoute
 /** Gateway and pairing configuration screen. */
 @Serializable
 data object GatewayRoute
-
-/** Embedded web dashboard screen (WebView). */
-@Serializable
-data object WebDashboardRoute
 
 /** Model routing rules screen. */
 @Serializable
@@ -236,3 +234,19 @@ data object LiteRTModelsRoute
 /** Google Workspace settings sub-screen. */
 @Serializable
 data object GoogleWorkspaceSettingsRoute
+
+/** Proactive routines list and management screen. */
+@Serializable
+data object RoutinesRoute
+
+/**
+ * Routine editor screen.
+ *
+ * @property routineId Identifier of the routine to edit, or null to create a new routine.
+ * @property proposalId Identifier of a chat routine proposal to resolve when saved, or null.
+ */
+@Serializable
+data class RoutineEditorRoute(
+    val routineId: String? = null,
+    val proposalId: String? = null,
+)

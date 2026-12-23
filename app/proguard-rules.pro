@@ -19,5 +19,8 @@
 -keep class net.zetetic.database.** { *; }
 -dontwarn net.zetetic.database.**
 
+# ONNX Runtime looks up the Java tensor and session classes from JNI.
+-keep class ai.onnxruntime.** { *; }
+
 # ViewModels: keep constructors for AndroidViewModelFactory reflection.
 -keep class * extends androidx.lifecycle.AndroidViewModel { <init>(android.app.Application); }

@@ -10,13 +10,14 @@ import kotlinx.coroutines.channels.Channel
 import kotlinx.coroutines.flow.Flow
 import kotlinx.coroutines.flow.receiveAsFlow
 
-/** App-wide one-shot requests to open the voice assistant popup from system/app entrypoints. */
+/** Buffered while the main activity starts or waits for the app lock. */
 class VoiceAssistantLaunchRequests {
-    private val channel = Channel<Unit>(Channel.BUFFERED)
+    enum class Destination { Assistant, Settings }
 
-    val requests: Flow<Unit> = channel.receiveAsFlow()
+    private val channel = Channel<Destination>(Channel.CONFLATED)
+    val requests: Flow<Destination> = channel.receiveAsFlow()
 
-    fun requestOpen() {
-        channel.trySend(Unit)
+    fun requestOpen(destination: Destination = Destination.Assistant) {
+        channel.trySend(destination)
     }
 }

@@ -37,11 +37,34 @@ class InMemoryApiKeyRepository : ApiKeyRepository {
 
     override suspend fun save(apiKey: ApiKey) {
         store[apiKey.id] = apiKey
+        val siblings =
+            store.values.filter { it.id != apiKey.id && it.matchesProvider(apiKey.provider) }
+        val effective =
+            if (apiKey.isActive || siblings.none { it.isActive }) {
+                apiKey.copy(isActive = true)
+            } else {
+                apiKey
+            }
+        store[effective.id] = effective
+        if (effective.isActive) {
+            store.values
+                .filter {
+                    it.id != effective.id &&
+                        it.isActive &&
+                        it.matchesProvider(effective.provider)
+                }.forEach { sibling ->
+                    store[sibling.id] = sibling.copy(isActive = false)
+                }
+        }
         _keys.value = store.values.sortedByDescending { it.createdAt }
     }
 
     override suspend fun delete(id: String) {
-        store.remove(id)
+        val deleted = store.remove(id) ?: return
+        val siblings = store.values.filter { it.matchesProvider(deleted.provider) }
+        if (siblings.isNotEmpty() && siblings.none { it.isActive }) {
+            save(siblings.maxByOrNull { it.createdAt } ?: siblings.first())
+        }
         _keys.value = store.values.sortedByDescending { it.createdAt }
     }
 
@@ -58,6 +81,7 @@ class InMemoryApiKeyRepository : ApiKeyRepository {
                     put(JSON_KEY_STATUS, key.status.name)
                     put(JSON_KEY_REFRESH_TOKEN, key.refreshToken)
                     put(JSON_KEY_EXPIRES_AT, key.expiresAt)
+                    put(JSON_KEY_ACTIVE, key.isActive)
                 },
             )
         }
@@ -99,6 +123,7 @@ class InMemoryApiKeyRepository : ApiKeyRepository {
                     status = parseKeyStatus(obj.optString(JSON_KEY_STATUS, KeyStatus.ACTIVE.name)),
                     refreshToken = obj.optString(JSON_KEY_REFRESH_TOKEN, ""),
                     expiresAt = obj.optLong(JSON_KEY_EXPIRES_AT, 0L),
+                    isActive = obj.optBoolean(JSON_KEY_ACTIVE, false),
                 ),
             )
             count++
@@ -106,7 +131,8 @@ class InMemoryApiKeyRepository : ApiKeyRepository {
         return count
     }
 
-    override suspend fun getByProvider(provider: String): ApiKey? = store.values.find { it.provider.equals(provider, ignoreCase = true) }
+    override suspend fun getAllByProvider(provider: String): List<ApiKey> =
+        _keys.value.filter { it.matchesProvider(provider) }
 
     /** Constants for [InMemoryApiKeyRepository]. */
     companion object {
@@ -122,6 +148,7 @@ class InMemoryApiKeyRepository : ApiKeyRepository {
         private const val JSON_KEY_STATUS = "status"
         private const val JSON_KEY_REFRESH_TOKEN = "refresh_token"
         private const val JSON_KEY_EXPIRES_AT = "expires_at"
+        private const val JSON_KEY_ACTIVE = "active"
 
         private fun parseKeyStatus(value: String): KeyStatus =
             try {

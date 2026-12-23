@@ -36,7 +36,7 @@ import com.zeroclaw.android.model.content.BlockState
 import com.zeroclaw.android.model.content.ContentBlock
 import com.zeroclaw.android.runtime.BlockCapability
 import com.zeroclaw.android.runtime.BlockContext
-import coil3.compose.AsyncImage
+import coil3.compose.SubcomposeAsyncImage
 import com.zeroclaw.android.ui.component.LinkifiedText
 import com.zeroclaw.android.ui.component.MarkdownText
 import kotlin.reflect.KClass
@@ -120,13 +120,13 @@ object CalloutBlockRenderer : BlockRenderer<ContentBlock.Callout> {
         context: RenderContext,
         modifier: Modifier,
     ) {
-        val (containerColor, badgeText) = when (block.kind.lowercase()) {
-            "warning" -> Pair(Color(0xFFFFF3E0), "⚠️ WARNING")
-            "success" -> Pair(Color(0xE8E8F5E9), "✅ SUCCESS")
-            "error" -> Pair(Color(0xFFFFEBEE), "❌ ERROR")
-            "tip" -> Pair(Color(0xFFF3E5F5), "💡 TIP")
-            "quote" -> Pair(MaterialTheme.colorScheme.surfaceVariant, "💬 QUOTE")
-            else -> Pair(Color(0xFFE3F2FD), "ℹ️ NOTE")
+        val (containerColor, contentColor, badgeText) = when (block.kind.lowercase()) {
+            "warning" -> Triple(MaterialTheme.colorScheme.tertiaryContainer, MaterialTheme.colorScheme.onTertiaryContainer, "⚠️ WARNING")
+            "success" -> Triple(MaterialTheme.colorScheme.secondaryContainer, MaterialTheme.colorScheme.onSecondaryContainer, "✅ SUCCESS")
+            "error" -> Triple(MaterialTheme.colorScheme.errorContainer, MaterialTheme.colorScheme.onErrorContainer, "❌ ERROR")
+            "tip" -> Triple(MaterialTheme.colorScheme.primaryContainer, MaterialTheme.colorScheme.onPrimaryContainer, "💡 TIP")
+            "quote" -> Triple(MaterialTheme.colorScheme.surfaceVariant, MaterialTheme.colorScheme.onSurfaceVariant, "💬 QUOTE")
+            else -> Triple(MaterialTheme.colorScheme.surfaceContainerHigh, MaterialTheme.colorScheme.onSurface, "ℹ️ NOTE")
         }
 
         Surface(
@@ -140,12 +140,12 @@ object CalloutBlockRenderer : BlockRenderer<ContentBlock.Callout> {
                 Text(
                     text = block.title ?: badgeText,
                     style = MaterialTheme.typography.labelMedium,
-                    color = MaterialTheme.colorScheme.onSurface,
+                    color = contentColor,
                 )
                 Text(
                     text = block.content,
                     style = MaterialTheme.typography.bodyMedium,
-                    color = MaterialTheme.colorScheme.onSurface.copy(alpha = 0.9f),
+                    color = contentColor.copy(alpha = 0.9f),
                     modifier = Modifier.padding(top = 4.dp),
                 )
             }
@@ -221,8 +221,8 @@ object CodeBlockRenderer : BlockRenderer<ContentBlock.Code> {
                                     )
                                 }
                                 val textColor = when {
-                                    block.isDiff && line.startsWith("+") -> Color(0xFF2E7D32)
-                                    block.isDiff && line.startsWith("-") -> Color(0xFFC62828)
+                                    block.isDiff && line.startsWith("+") -> MaterialTheme.colorScheme.primary
+                                    block.isDiff && line.startsWith("-") -> MaterialTheme.colorScheme.error
                                     else -> MaterialTheme.colorScheme.onSurface
                                 }
                                 Text(
@@ -368,11 +368,22 @@ object ImageBlockRenderer : BlockRenderer<ContentBlock.Image> {
                         color = MaterialTheme.colorScheme.error,
                     )
                 } else if (!imageModel.isNullOrBlank()) {
-                    AsyncImage(
+                    SubcomposeAsyncImage(
                         model = imageModel,
                         contentDescription = description,
                         contentScale = ContentScale.Fit,
                         modifier = Modifier.fillMaxWidth().heightIn(max = 280.dp),
+                        loading = {
+                            CircularProgressIndicator(strokeWidth = 2.dp)
+                        },
+                        error = {
+                            Text(
+                                text = "Image unavailable: $description",
+                                style = MaterialTheme.typography.bodySmall,
+                                color = MaterialTheme.colorScheme.onSurfaceVariant,
+                                modifier = Modifier.padding(12.dp),
+                            )
+                        },
                     )
                 } else {
                     Column(
@@ -423,18 +434,12 @@ object DefaultBlockRenderer : BlockRenderer<ContentBlock> {
             }
 
             is ContentBlock.Markdown -> {
-                if (!isBlockStreaming) {
-                    MarkdownText(
-                        markdown = block.markdown,
-                        style = MaterialTheme.typography.bodyMedium,
-                        color = textColor,
-                        modifier = modifier,
-                    )
-                } else LinkifiedText(
-                    text = if (isBlockStreaming) "${block.markdown} █" else block.markdown,
+                MarkdownText(
+                    markdown = block.markdown,
                     style = MaterialTheme.typography.bodyMedium,
                     color = textColor,
                     modifier = modifier,
+                    showStreamingCursor = isBlockStreaming,
                 )
             }
 
@@ -532,6 +537,15 @@ object DefaultBlockRenderer : BlockRenderer<ContentBlock> {
 object ContentBlockRendererRegistry {
     private val renderers = mutableMapOf<KClass<out ContentBlock>, BlockRenderer<out ContentBlock>>()
     private var fallbackRenderer: BlockRenderer<ContentBlock.Unknown> = UnknownBlockRenderer
+
+    init {
+        // Register built-in rich renderers eagerly so rendering never depends on
+        // whether BlockPluginRegistry has been touched yet at runtime.
+        register(ContentBlock.Image::class, ImageBlockRenderer)
+        register(ContentBlock.Code::class, CodeBlockRenderer)
+        register(ContentBlock.Callout::class, CalloutBlockRenderer)
+        register(ContentBlock.Container::class, ContainerBlockRenderer)
+    }
 
     fun <T : ContentBlock> register(kclass: KClass<T>, renderer: BlockRenderer<T>) {
         renderers[kclass] = renderer

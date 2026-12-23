@@ -65,6 +65,7 @@ package com.zeroclaw.android.model
  * @property memoryVectorWeight Weight for vector similarity in recall (0.0–1.0).
  * @property memoryKeywordWeight Weight for keyword matching in recall (0.0–1.0).
  * @property composioEnabled Whether Composio tool integration is active.
+ * @property composioAccountSelected Use the device's encrypted Composio login instead of the saved manual key.
  * @property composioApiKey Composio API key.
  * @property composioEntityId Composio entity identifier.
  * @property browserEnabled Whether the browser tool is enabled.
@@ -166,7 +167,6 @@ data class AppSettings(
     val tunnelCustomUrlPattern: String = "",
     val gatewayRequirePairing: Boolean = false,
     val gatewayAllowPublicBind: Boolean = false,
-    val gatewayWebDistDir: String = "",
     val gatewayPairedTokens: String = "",
     val gatewayPairRateLimit: Int = DEFAULT_PAIR_RATE_LIMIT,
     val gatewayWebhookRateLimit: Int = DEFAULT_WEBHOOK_RATE_LIMIT,
@@ -185,6 +185,7 @@ data class AppSettings(
     val memoryVectorWeight: Float = DEFAULT_VECTOR_WEIGHT,
     val memoryKeywordWeight: Float = DEFAULT_KEYWORD_WEIGHT,
     val composioEnabled: Boolean = false,
+    val composioAccountSelected: Boolean = false,
     val composioApiKey: String = "",
     val composioEntityId: String = "default",
     val mcpEnabled: Boolean = false,
@@ -250,6 +251,7 @@ data class AppSettings(
     val pluginSyncEnabled: Boolean = false,
     val pluginSyncIntervalHours: Int = DEFAULT_PLUGIN_SYNC_INTERVAL,
     val lastPluginSyncTimestamp: Long = 0L,
+    val proactiveRoutinesEnabled: Boolean = false,
     val stripThinkingTags: Boolean = false,
     val theme: ThemeMode = ThemeMode.DARK,
     val terminalAutoDelegateEnabled: Boolean = false,
@@ -274,6 +276,10 @@ data class AppSettings(
     val prootBrowserChromeDriverPort: Int = 9515,
     val prootBrowserAllowedDomains: String = "",
     val prootBrowserMaxActionsPerHour: Int = 100,
+    val accountSandboxEnabled: Boolean = false,
+    val accountSandboxAllowedDomains: String = "instagram.com",
+    val accountSandboxMaxActionsPerHour: Int = 100,
+    val linuxDesktopEnabled: Boolean = false,
 ) {
     /**
      * Returns a string representation with secret fields redacted.

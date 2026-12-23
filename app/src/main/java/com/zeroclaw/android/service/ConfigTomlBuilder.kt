@@ -228,7 +228,6 @@ data class GlobalTomlConfig(
     val gatewayPort: Int = DEFAULT_GATEWAY_PORT,
     val gatewayRequirePairing: Boolean = false,
     val gatewayAllowPublicBind: Boolean = false,
-    val gatewayWebDistDir: String = "",
     val gatewayPairedTokens: List<String> = emptyList(),
     val gatewayPairRateLimit: Int = DEFAULT_PAIR_RATE,
     val gatewayWebhookRateLimit: Int = DEFAULT_WEBHOOK_RATE,
@@ -698,9 +697,6 @@ object ConfigTomlBuilder {
         appendLine("port = ${config.gatewayPort.coerceAtLeast(0)}")
         appendLine("require_pairing = ${config.gatewayRequirePairing}")
         appendLine("allow_public_bind = ${config.gatewayAllowPublicBind}")
-        if (config.gatewayWebDistDir.isNotBlank()) {
-            appendLine("web_dist_dir = ${tomlString(config.gatewayWebDistDir)}")
-        }
         if (config.gatewayPairedTokens.isNotEmpty()) {
             val list = config.gatewayPairedTokens.joinToString(", ") { tomlString(it) }
             appendLine("paired_tokens = [$list]")

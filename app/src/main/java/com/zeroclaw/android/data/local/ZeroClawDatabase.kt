@@ -25,6 +25,8 @@ import com.zeroclaw.android.data.local.dao.InteractionOutcomeDao
 import com.zeroclaw.android.data.local.dao.LogEntryDao
 import com.zeroclaw.android.data.local.dao.MemoryFactsDao
 import com.zeroclaw.android.data.local.dao.PluginDao
+import com.zeroclaw.android.data.local.dao.RoutineDao
+import com.zeroclaw.android.data.local.dao.RoutineProposalDao
 import com.zeroclaw.android.data.local.dao.SkillExecutionDao
 import com.zeroclaw.android.data.local.dao.TerminalEntryDao
 import com.zeroclaw.android.data.local.dao.TermuxAuditDao
@@ -72,6 +74,9 @@ import com.zeroclaw.android.model.SensorAlert
 import com.zeroclaw.android.model.ActuatorCommand
 import com.zeroclaw.android.model.HardwareAuditLog
 import com.zeroclaw.android.data.local.entity.GreetingHistoryEntity
+import com.zeroclaw.android.data.local.entity.RoutineEntity
+import com.zeroclaw.android.data.local.entity.RoutineProposalEntity
+import com.zeroclaw.android.data.local.entity.RoutineRunEntity
 import com.zeroclaw.android.data.local.dao.GreetingHistoryDao
 import com.zeroclaw.android.data.db.greeting.GreetingTypeConverters
 import kotlinx.coroutines.CoroutineScope
@@ -131,8 +136,12 @@ import com.zeroclaw.android.data.local.SeedData
         TermuxAuditEntity::class,
         // Greeting history for dynamic welcome messages
         GreetingHistoryEntity::class,
+        // Proactive routines and their run history
+        RoutineEntity::class,
+        RoutineRunEntity::class,
+        RoutineProposalEntity::class,
     ],
-    version = 28,
+    version = 33,
     exportSchema = true,
 )
 abstract class ZeroClawDatabase : RoomDatabase() {
@@ -224,6 +233,12 @@ abstract class ZeroClawDatabase : RoomDatabase() {
 
     /** Data access object for greeting history. */
     abstract fun greetingHistoryDao(): GreetingHistoryDao
+
+    /** Data access object for proactive routines and run history. */
+    abstract fun routineDao(): RoutineDao
+
+    /** Data access object for chat-originated routine proposals. */
+    abstract fun routineProposalDao(): RoutineProposalDao
 
     /** Factory and constants for [ZeroClawDatabase]. */
     companion object {
@@ -1232,6 +1247,151 @@ abstract class ZeroClawDatabase : RoomDatabase() {
                 }
             }
 
+        /**
+         * Migration from schema version 28 to 29: adds proactive routine
+         * definitions and their run history.
+         */
+        private val MIGRATION_28_29 =
+            object : Migration(28, 29) {
+                override fun migrate(db: SupportSQLiteDatabase) {
+                    db.execSQL(
+                        """
+                        CREATE TABLE IF NOT EXISTS `routines` (
+                            `id` TEXT NOT NULL,
+                            `name` TEXT NOT NULL,
+                            `enabled` INTEGER NOT NULL,
+                            `triggerJson` TEXT NOT NULL,
+                            `constraintsJson` TEXT NOT NULL,
+                            `actionJson` TEXT NOT NULL,
+                            `createdAtEpochMs` INTEGER NOT NULL,
+                            `updatedAtEpochMs` INTEGER NOT NULL,
+                            `nextRunAtEpochMs` INTEGER,
+                            `lastRunAtEpochMs` INTEGER,
+                            PRIMARY KEY(`id`)
+                        )
+                        """.trimIndent(),
+                    )
+                    db.execSQL(
+                        "CREATE INDEX IF NOT EXISTS `index_routines_enabled` ON `routines` (`enabled`)",
+                    )
+                    db.execSQL(
+                        "CREATE INDEX IF NOT EXISTS `index_routines_nextRunAtEpochMs` ON `routines` (`nextRunAtEpochMs`)",
+                    )
+                    db.execSQL(
+                        """
+                        CREATE TABLE IF NOT EXISTS `routine_runs` (
+                            `id` TEXT NOT NULL,
+                            `routineId` TEXT NOT NULL,
+                            `triggerType` TEXT NOT NULL,
+                            `status` TEXT NOT NULL,
+                            `startedAtEpochMs` INTEGER NOT NULL,
+                            `finishedAtEpochMs` INTEGER,
+                            `durationMs` INTEGER,
+                            `resultSummary` TEXT,
+                            `errorMessage` TEXT,
+                            `triggerPayloadRedacted` TEXT,
+                            PRIMARY KEY(`id`)
+                        )
+                        """.trimIndent(),
+                    )
+                    db.execSQL(
+                        "CREATE INDEX IF NOT EXISTS `index_routine_runs_routineId_startedAtEpochMs` " +
+                            "ON `routine_runs` (`routineId`, `startedAtEpochMs`)",
+                    )
+                }
+            }
+
+        /**
+         * Migration from schema version 29 to 30: adds persisted chat routine
+         * proposals awaiting user confirmation.
+         */
+        private val MIGRATION_29_30 =
+            object : Migration(29, 30) {
+                override fun migrate(db: SupportSQLiteDatabase) {
+                    db.execSQL(
+                        """
+                        CREATE TABLE IF NOT EXISTS `routine_proposals` (
+                            `id` TEXT NOT NULL,
+                            `scopeId` TEXT NOT NULL,
+                            `action` TEXT NOT NULL,
+                            `status` TEXT NOT NULL,
+                            `payloadJson` TEXT NOT NULL,
+                            `createdAtEpochMs` INTEGER NOT NULL,
+                            `updatedAtEpochMs` INTEGER NOT NULL,
+                            `resolvedRoutineId` TEXT,
+                            `errorMessage` TEXT,
+                            PRIMARY KEY(`id`)
+                        )
+                        """.trimIndent(),
+                    )
+                    db.execSQL(
+                        "CREATE INDEX IF NOT EXISTS `index_routine_proposals_scopeId_createdAtEpochMs` " +
+                            "ON `routine_proposals` (`scopeId`, `createdAtEpochMs`)",
+                    )
+                }
+            }
+
+        private val MIGRATION_30_31 =
+            object : Migration(30, 31) {
+                override fun migrate(db: SupportSQLiteDatabase) {
+                    db.execSQL(
+                        """
+                        INSERT OR IGNORE INTO `plugins` (
+                            `id`, `name`, `description`, `version`, `author`, `category`,
+                            `is_installed`, `is_enabled`, `config_json`
+                        ) VALUES (
+                            'official-account-sandbox',
+                            'Account Sandbox',
+                            'Optional GUI/browser sandbox for logged-in web apps. Exposes only scoped browser and desktop tools; no shell access to the authenticated profile.',
+                            '1.0.0',
+                            'Zero-Assist',
+                            'TOOL',
+                            0,
+                            0,
+                            '{}'
+                        )
+                        """.trimIndent(),
+                    )
+                }
+            }
+
+        private val MIGRATION_31_32 =
+            object : Migration(31, 32) {
+                override fun migrate(db: SupportSQLiteDatabase) {
+                    db.execSQL(
+                        """
+                        INSERT OR IGNORE INTO `plugins` (
+                            `id`, `name`, `description`, `version`, `author`, `category`,
+                            `is_installed`, `is_enabled`, `config_json`
+                        ) VALUES (
+                            'official-linux-desktop',
+                            'Linux Desktop',
+                            'Optional XFCE desktop inside the Linux sandbox on a private virtual display. Use it to run and control desktop GUI apps with mouse and keyboard.',
+                            '1.0.0',
+                            'Zero-Assist',
+                            'TOOL',
+                            0,
+                            0,
+                            '{}'
+                        )
+                        """.trimIndent(),
+                    )
+                }
+            }
+
+        private val MIGRATION_32_33 =
+            object : Migration(32, 33) {
+                override fun migrate(db: SupportSQLiteDatabase) {
+                    db.execSQL(
+                        "ALTER TABLE `terminal_entries` ADD COLUMN `conversation_id` TEXT",
+                    )
+                    db.execSQL(
+                        "CREATE INDEX IF NOT EXISTS `index_terminal_entries_conversation_id` " +
+                            "ON `terminal_entries` (`conversation_id`)",
+                    )
+                }
+            }
+
         val MIGRATIONS: Array<Migration> =
             arrayOf(
                 MIGRATION_1_2,
@@ -1261,6 +1421,11 @@ abstract class ZeroClawDatabase : RoomDatabase() {
                 MIGRATION_25_26,
                 MIGRATION_26_27,
                 MIGRATION_27_28,
+                MIGRATION_28_29,
+                MIGRATION_29_30,
+                MIGRATION_30_31,
+                MIGRATION_31_32,
+                MIGRATION_32_33,
             )
 
         /**

@@ -23,6 +23,7 @@ import androidx.compose.ui.graphics.drawscope.scale
 import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.semantics.contentDescription
 import androidx.compose.ui.semantics.semantics
+import com.zeroclaw.android.util.LocalPowerSaveMode
 import androidx.compose.ui.unit.dp
 import kotlinx.coroutines.isActive
 
@@ -81,14 +82,15 @@ fun ThinkingOrb(
     val resolved = remember(state, orbSize) { resolvePreset(state, orbSize) }
     val draw = MODE_DRAWS.getValue(resolved.mode)
     val effSpeed = resolved.speed * speed
+    val motionDisabled = reducedMotion || LocalPowerSaveMode.current
 
-    var timeSec by remember { mutableStateOf(if (reducedMotion) 0.6f else 0f) }
+    var timeSec by remember { mutableStateOf(if (motionDisabled) 0.6f else 0f) }
     // Read via rememberUpdatedState so the long-running frame loop always sees the latest
     // `paused` value without needing to restart.
     val latestPaused = rememberUpdatedState(paused)
 
-    LaunchedEffect(effSpeed, reducedMotion) {
-        if (reducedMotion) return@LaunchedEffect
+    LaunchedEffect(effSpeed, motionDisabled) {
+        if (motionDisabled) return@LaunchedEffect
         while (isActive) {
             withFrameNanos { nanos ->
                 if (!latestPaused.value) {

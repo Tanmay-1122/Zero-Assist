@@ -11,6 +11,7 @@ import com.zeroclaw.android.model.KeyStatus
 import kotlinx.coroutines.flow.first
 import kotlinx.coroutines.test.runTest
 import org.junit.jupiter.api.Assertions.assertEquals
+import org.junit.jupiter.api.Assertions.assertFalse
 import org.junit.jupiter.api.Assertions.assertNotEquals
 import org.junit.jupiter.api.Assertions.assertNull
 import org.junit.jupiter.api.Assertions.assertTrue
@@ -39,7 +40,7 @@ class ApiKeyRepositoryTest {
     fun `save and retrieve by id`() =
         runTest {
             val repo = InMemoryApiKeyRepository()
-            val key = ApiKey(id = "1", provider = "OpenAI", key = "sk-test123")
+            val key = ApiKey(id = "1", provider = "OpenAI", key = "sk-test123", isActive = true)
             repo.save(key)
             assertEquals(key, repo.getById("1"))
         }
@@ -264,7 +265,7 @@ class ApiKeyRepositoryTest {
     fun `getByProviderFresh returns key when not OAuth`() =
         runTest {
             val repo = InMemoryApiKeyRepository()
-            val key = ApiKey(id = "1", provider = "openai", key = "sk-regular-key")
+            val key = ApiKey(id = "1", provider = "openai", key = "sk-regular-key", isActive = true)
             repo.save(key)
             val result = repo.getByProviderFresh("openai")
             assertEquals(key, result)
@@ -283,6 +284,7 @@ class ApiKeyRepositoryTest {
                     key = "sk-ant-oat01-valid",
                     refreshToken = "sk-ant-ort01-refresh",
                     expiresAt = farFuture,
+                    isActive = true,
                 )
             repo.save(key)
             val result = repo.getByProviderFresh("anthropic")
@@ -309,6 +311,111 @@ class ApiKeyRepositoryTest {
 
             assertNull(result)
             assertEquals(KeyStatus.INVALID, repo.getById("1")?.status)
+        }
+
+    @Test
+    @DisplayName("stores multiple keys for the same provider")
+    fun `stores multiple keys for the same provider`() =
+        runTest {
+            val repo = InMemoryApiKeyRepository()
+            repo.save(ApiKey(id = "1", provider = "openai", key = "sk-one"))
+            repo.save(ApiKey(id = "2", provider = "openai", key = "sk-two"))
+
+            assertEquals(2, repo.keys.first().size)
+            assertEquals(2, repo.getAllByProvider("openai").size)
+        }
+
+    @Test
+    @DisplayName("first key for a provider becomes active automatically")
+    fun `first key for a provider becomes active automatically`() =
+        runTest {
+            val repo = InMemoryApiKeyRepository()
+            repo.save(ApiKey(id = "1", provider = "openai", key = "sk-one"))
+
+            assertTrue(repo.getById("1")?.isActive == true)
+        }
+
+    @Test
+    @DisplayName("subsequent keys stay standby while an active key exists")
+    fun `subsequent keys stay standby while an active key exists`() =
+        runTest {
+            val repo = InMemoryApiKeyRepository()
+            repo.save(ApiKey(id = "1", provider = "openai", key = "sk-one"))
+            repo.save(ApiKey(id = "2", provider = "openai", key = "sk-two"))
+
+            assertTrue(repo.getById("1")?.isActive == true)
+            assertFalse(repo.getById("2")?.isActive == true)
+        }
+
+    @Test
+    @DisplayName("getByProvider prefers the active key")
+    fun `getByProvider prefers the active key`() =
+        runTest {
+            val repo = InMemoryApiKeyRepository()
+            repo.save(ApiKey(id = "1", provider = "openai", key = "sk-one"))
+            repo.save(ApiKey(id = "2", provider = "openai", key = "sk-two"))
+
+            assertEquals("1", repo.getByProvider("openai")?.id)
+        }
+
+    @Test
+    @DisplayName("setActiveKey switches the active credential")
+    fun `setActiveKey switches the active credential`() =
+        runTest {
+            val repo = InMemoryApiKeyRepository()
+            repo.save(ApiKey(id = "1", provider = "openai", key = "sk-one"))
+            repo.save(ApiKey(id = "2", provider = "openai", key = "sk-two"))
+
+            repo.setActiveKey("openai", "2")
+
+            assertFalse(repo.getById("1")?.isActive == true)
+            assertTrue(repo.getById("2")?.isActive == true)
+            assertEquals("2", repo.getByProvider("openai")?.id)
+        }
+
+    @Test
+    @DisplayName("deleting the active key activates a remaining sibling")
+    fun `deleting the active key activates a remaining sibling`() =
+        runTest {
+            val repo = InMemoryApiKeyRepository()
+            repo.save(ApiKey(id = "1", provider = "openai", key = "sk-one", createdAt = 1L))
+            repo.save(ApiKey(id = "2", provider = "openai", key = "sk-two", createdAt = 2L))
+
+            repo.delete("1")
+
+            assertTrue(repo.getById("2")?.isActive == true)
+            assertEquals("2", repo.getByProvider("openai")?.id)
+        }
+
+    @Test
+    @DisplayName("export and import preserves the active key")
+    fun `export and import preserves the active key`() =
+        runTest {
+            val repo = InMemoryApiKeyRepository()
+            repo.save(ApiKey(id = "1", provider = "openai", key = "sk-one"))
+            repo.save(ApiKey(id = "2", provider = "openai", key = "sk-two"))
+            repo.setActiveKey("openai", "2")
+
+            val exported = repo.exportAll(TEST_PASSPHRASE)
+            val newRepo = InMemoryApiKeyRepository()
+            newRepo.importFrom(exported, TEST_PASSPHRASE)
+
+            val imported = newRepo.getAllByProvider("openai")
+            assertEquals(2, imported.size)
+            assertEquals(1, imported.count { it.isActive })
+            assertEquals("sk-two", imported.first { it.isActive }.key)
+        }
+
+    @Test
+    @DisplayName("provider aliases resolve to the same key group")
+    fun `provider aliases resolve to the same key group`() =
+        runTest {
+            val repo = InMemoryApiKeyRepository()
+            repo.save(ApiKey(id = "1", provider = "xai", key = "xai-one"))
+            repo.save(ApiKey(id = "2", provider = "grok", key = "xai-two"))
+
+            assertEquals(2, repo.getAllByProvider("grok").size)
+            assertEquals(1, repo.getAllByProvider("xai").count { it.isActive })
         }
 
     /** Constants for test fixtures. */

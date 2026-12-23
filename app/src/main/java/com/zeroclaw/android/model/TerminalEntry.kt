@@ -16,6 +16,7 @@ package com.zeroclaw.android.model
  * @property entryType The kind of entry: "input", "response", "error", or "system".
  * @property timestamp Epoch milliseconds when the entry was created.
  * @property imageUris Content URIs of images attached to this entry (empty for text-only).
+ * @property conversationId Owning conversation ID, or null for legacy entries.
  */
 data class TerminalEntry(
     val id: Long = 0,
@@ -23,4 +24,5 @@ data class TerminalEntry(
     val entryType: String,
     val timestamp: Long = System.currentTimeMillis(),
     val imageUris: List<String> = emptyList(),
+    val conversationId: String? = null,
 )

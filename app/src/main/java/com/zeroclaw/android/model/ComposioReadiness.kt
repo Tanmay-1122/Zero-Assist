@@ -6,10 +6,11 @@
 
 package com.zeroclaw.android.model
 
-/** The Android-side interpretation of the configured Composio key. */
+/** The active Composio authentication method, if any. */
 enum class ComposioKeyMode {
     Disabled,
     Missing,
+    Account,
     Sessions,
     LegacyRest,
     CliUser,
@@ -18,8 +19,8 @@ enum class ComposioKeyMode {
 /**
  * Readiness state for the Composio integration.
  *
- * Android accepts both current `ck_` Sessions/MCP consumer keys and legacy REST
- * keys, but a blank key or `uak_` CLI login key cannot activate tools.
+ * A selected account takes priority. In manual mode Android accepts `ck_`
+ * consumer keys and legacy REST keys. CLI keys cannot activate tools.
  */
 data class ComposioReadiness(
     val mode: ComposioKeyMode,
@@ -34,7 +35,8 @@ data class ComposioReadiness(
         when (mode) {
             ComposioKeyMode.Disabled -> "Composio is disabled."
             ComposioKeyMode.Missing ->
-                "Composio inactive: add a ck_ Sessions/MCP key or a legacy REST project key."
+                "Sign in to Composio or enter a key to enable tools."
+            ComposioKeyMode.Account -> "Using the Composio account on this device."
             ComposioKeyMode.Sessions ->
                 "ck_ Sessions/MCP key detected. Connected account tools use your Composio " +
                     "account; entity ID is ignored."
@@ -49,6 +51,7 @@ data class ComposioReadiness(
         fun from(
             enabled: Boolean,
             apiKey: String,
+            accountSelected: Boolean = false,
         ): ComposioReadiness {
             if (!enabled) {
                 return ComposioReadiness(
@@ -58,12 +61,13 @@ data class ComposioReadiness(
                 )
             }
 
+            if (accountSelected) return ComposioReadiness(ComposioKeyMode.Account, true, "")
             val trimmedKey = apiKey.trim()
             if (trimmedKey.isBlank()) {
                 return ComposioReadiness(
                     mode = ComposioKeyMode.Missing,
                     isActive = false,
-                    inactiveReason = "Add a ck_ Sessions/MCP key or a legacy REST project key.",
+                    inactiveReason = "Sign in to Composio or add a ck_ Sessions/MCP key or a legacy REST project key.",
                 )
             }
             if (trimmedKey.startsWith(COMPOSIO_CLI_USER_KEY_PREFIX)) {

@@ -24,6 +24,8 @@ import com.zeroclaw.android.model.ThemeMode
 import com.zeroclaw.android.navigation.ZeroAssistAppShell
 import com.zeroclaw.android.startup.AppStartupTrace
 import com.zeroclaw.android.service.VoiceAssistantIntentRouter
+import com.zeroclaw.android.service.VoiceAssistantLaunchRequests
+import com.zeroclaw.android.service.routine.RoutineNotificationManager
 import com.zeroclaw.android.ui.theme.ZeroAssistTheme
 
 /**
@@ -36,7 +38,8 @@ import com.zeroclaw.android.ui.theme.ZeroAssistTheme
 class MainActivity : ComponentActivity() {
     override fun onCreate(savedInstanceState: Bundle?) {
         super.onCreate(savedInstanceState)
-        handleVoiceAssistantIntent(intent)
+        if (savedInstanceState == null) handleVoiceAssistantIntent(intent)
+        handleRoutineIntent(intent)
         enableEdgeToEdge()
         if (!BuildConfig.DEBUG) {
             window.setFlags(
@@ -75,20 +78,25 @@ class MainActivity : ComponentActivity() {
         super.onNewIntent(intent)
         setIntent(intent)
         handleVoiceAssistantIntent(intent)
+        handleRoutineIntent(intent)
+    }
+
+    private fun handleRoutineIntent(intent: Intent?) {
+        if (intent?.getBooleanExtra(RoutineNotificationManager.EXTRA_OPEN_ROUTINES, false) != true) {
+            return
+        }
+        intent.removeExtra(RoutineNotificationManager.EXTRA_OPEN_ROUTINES)
+        (application as ZeroClawApplication).routineOpenRequests.requestOpen()
     }
 
     private fun handleVoiceAssistantIntent(intent: Intent?) {
-        if (VoiceAssistantIntentRouter.opensVoiceAssistant(intent)) {
-            if (intent?.action == Intent.ACTION_ASSIST) {
-                startActivity(
-                    Intent(this, VoiceAssistantActivity::class.java)
-                        .setAction(VoiceAssistantIntentRouter.ACTION_OPEN_VOICE_ASSISTANT)
-                        .addFlags(Intent.FLAG_ACTIVITY_SINGLE_TOP),
-                )
-                finish()
-                return
-            }
-            (application as ZeroClawApplication).voiceAssistantLaunchRequests.requestOpen()
+        val target = when {
+            intent?.action == VoiceAssistantIntentRouter.ACTION_OPEN_VOICE_SETTINGS ->
+                VoiceAssistantLaunchRequests.Destination.Settings
+            VoiceAssistantIntentRouter.opensVoiceAssistant(intent) ->
+                VoiceAssistantLaunchRequests.Destination.Assistant
+            else -> return
         }
+        (application as ZeroClawApplication).voiceAssistantLaunchRequests.requestOpen(target)
     }
 }

@@ -9,17 +9,20 @@ package com.zeroclaw.android.data.repository
 import android.content.Context
 import android.content.SharedPreferences
 import android.util.Log
-import com.zeroclaw.android.data.ProviderRegistry
 import com.zeroclaw.android.data.SecurePrefsProvider
 import com.zeroclaw.android.data.StorageHealth
 import com.zeroclaw.android.model.ApiKey
 import com.zeroclaw.android.model.KeyStatus
+import kotlinx.coroutines.CompletableDeferred
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.flow.Flow
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.StateFlow
 import kotlinx.coroutines.flow.asStateFlow
+import kotlinx.coroutines.flow.emitAll
+import kotlinx.coroutines.flow.flow
 import kotlinx.coroutines.launch
+import kotlinx.coroutines.runBlocking
 import org.json.JSONArray
 import org.json.JSONObject
 
@@ -47,19 +50,41 @@ class EncryptedApiKeyRepository(
     private val ioScope: CoroutineScope? = null,
     prefsOverride: SharedPreferences? = null,
 ) : ApiKeyRepository {
+    @Volatile
+    private var _storageHealth: StorageHealth = StorageHealth.Healthy
     override val storageHealth: StorageHealth
+        get() = _storageHealth
 
-    private val prefs: SharedPreferences
+    // Keystore-backed prefs creation must not run on the main thread during
+    // Application.onCreate; with a background scope it is deferred and awaited
+    // by the suspending read/write paths below.
+    private val prefsDeferred = CompletableDeferred<SharedPreferences>()
+    private val loaded = CompletableDeferred<Unit>()
+
+    private suspend fun prefs(): SharedPreferences = prefsDeferred.await()
 
     init {
         if (prefsOverride != null) {
-            prefs = prefsOverride
-            storageHealth = StorageHealth.Healthy
+            prefsDeferred.complete(prefsOverride)
+            _storageHealth = StorageHealth.Healthy
         } else {
             requireNotNull(context) { "context required when prefsOverride is null" }
-            val (created, health) = SecurePrefsProvider.create(context, PREFS_NAME)
-            prefs = created
-            storageHealth = health
+            if (ioScope != null) {
+                ioScope.launch {
+                    val (created, health) =
+                        runCatching { SecurePrefsProvider.create(context, PREFS_NAME) }
+                            .getOrElse { error ->
+                                Log.e(TAG, "Failed to create encrypted prefs", error)
+                                com.zeroclaw.android.data.MapSharedPreferences() to StorageHealth.Degraded
+                            }
+                    _storageHealth = health
+                    prefsDeferred.complete(created)
+                }
+            } else {
+                val (created, health) = SecurePrefsProvider.create(context, PREFS_NAME)
+                _storageHealth = health
+                prefsDeferred.complete(created)
+            }
         }
     }
 
@@ -70,18 +95,36 @@ class EncryptedApiKeyRepository(
 
     init {
         if (ioScope != null) {
-            ioScope.launch { _keys.value = loadAll() }
+            ioScope.launch {
+                runCatching { loadAll() }
+                    .onSuccess { _keys.value = it }
+                    .onFailure { Log.e(TAG, "Failed to load API keys", it) }
+                loaded.complete(Unit)
+            }
         } else {
-            _keys.value = loadAll()
+            // Synchronous path (tests with prefsOverride / no background scope).
+            // prefsDeferred is already completed in this branch of the constructor.
+            runBlocking {
+                _keys.value = loadAll()
+                loaded.complete(Unit)
+            }
         }
     }
 
-    override val keys: Flow<List<ApiKey>> = _keys.asStateFlow()
+    /**
+     * Emits the loaded keys once initial decryption completes, then follows
+     * subsequent mutations. Waiting avoids a transient empty emission that
+     * could make one-shot readers (e.g. startup migrations) miss stored keys.
+     */
+    override val keys: Flow<List<ApiKey>> =
+        flow {
+            loaded.await()
+            emitAll(_keys)
+        }
 
     override suspend fun getById(id: String): ApiKey? = _keys.value.find { it.id == id }
 
     override suspend fun save(apiKey: ApiKey) {
-        persistToPrefs(apiKey)
         val current = _keys.value.toMutableList()
         val index = current.indexOfFirst { it.id == apiKey.id }
         if (index >= 0) {
@@ -89,12 +132,41 @@ class EncryptedApiKeyRepository(
         } else {
             current.add(apiKey)
         }
+        val siblings =
+            current.filter { it.id != apiKey.id && it.matchesProvider(apiKey.provider) }
+        val effective =
+            if (apiKey.isActive || siblings.none { it.isActive }) {
+                apiKey.copy(isActive = true)
+            } else {
+                apiKey
+            }
+        val effectiveIndex = current.indexOfFirst { it.id == effective.id }
+        current[effectiveIndex] = effective
+        if (effective.isActive) {
+            current.forEachIndexed { i, existing ->
+                if (
+                    existing.id != effective.id &&
+                    existing.isActive &&
+                    existing.matchesProvider(effective.provider)
+                ) {
+                    val deactivated = existing.copy(isActive = false)
+                    current[i] = deactivated
+                    persistToPrefs(deactivated)
+                }
+            }
+        }
+        persistToPrefs(effective)
         _keys.value = current.sortedByDescending { it.createdAt }
     }
 
     override suspend fun delete(id: String) {
-        prefs.edit().remove(id).apply()
+        val deleted = _keys.value.find { it.id == id } ?: return
+        prefs().edit().remove(id).apply()
         _keys.value = _keys.value.filter { it.id != id }
+        val siblings = _keys.value.filter { it.matchesProvider(deleted.provider) }
+        if (siblings.isNotEmpty() && siblings.none { it.isActive }) {
+            save(siblings.maxByOrNull { it.createdAt } ?: siblings.first())
+        }
     }
 
     override suspend fun exportAll(passphrase: String): String {
@@ -110,6 +182,7 @@ class EncryptedApiKeyRepository(
                     put(JSON_KEY_STATUS, key.status.name)
                     put(JSON_KEY_REFRESH_TOKEN, key.refreshToken)
                     put(JSON_KEY_EXPIRES_AT, key.expiresAt)
+                    put(JSON_KEY_ACTIVE, key.isActive)
                 },
             )
         }
@@ -151,29 +224,17 @@ class EncryptedApiKeyRepository(
                     status = parseKeyStatus(obj.optString(JSON_KEY_STATUS, KeyStatus.ACTIVE.name)),
                     refreshToken = obj.optString(JSON_KEY_REFRESH_TOKEN, ""),
                     expiresAt = obj.optLong(JSON_KEY_EXPIRES_AT, 0L),
+                    isActive = obj.optBoolean(JSON_KEY_ACTIVE, false),
                 )
-            persistToPrefs(apiKey)
+            save(apiKey)
             count++
         }
         _keys.value = loadAll()
         return count
     }
 
-    override suspend fun getByProvider(provider: String): ApiKey? {
-        val resolved = ProviderRegistry.findById(provider)
-        val targetId = resolved?.id ?: provider.lowercase()
-        val targetAliases =
-            resolved
-                ?.aliases
-                .orEmpty()
-                .map { it.lowercase() }
-                .toSet() + targetId
-        return _keys.value.firstOrNull { key ->
-            val keyResolved = ProviderRegistry.findById(key.provider)
-            val keyId = keyResolved?.id ?: key.provider.lowercase()
-            keyId in targetAliases
-        }
-    }
+    override suspend fun getAllByProvider(provider: String): List<ApiKey> =
+        _keys.value.filter { it.matchesProvider(provider) }
 
     /**
      * Writes a single [ApiKey] to encrypted preferences as a JSON string.
@@ -182,7 +243,7 @@ class EncryptedApiKeyRepository(
      * that batch callers like [importFrom] can write many keys without
      * triggering a full [loadAll] on each iteration.
      */
-    private fun persistToPrefs(apiKey: ApiKey) {
+    private suspend fun persistToPrefs(apiKey: ApiKey) {
         val json =
             JSONObject().apply {
                 put(JSON_KEY_ID, apiKey.id)
@@ -193,14 +254,17 @@ class EncryptedApiKeyRepository(
                 put(JSON_KEY_STATUS, apiKey.status.name)
                 put(JSON_KEY_REFRESH_TOKEN, apiKey.refreshToken)
                 put(JSON_KEY_EXPIRES_AT, apiKey.expiresAt)
+                put(JSON_KEY_ACTIVE, apiKey.isActive)
             }
-        prefs.edit().putString(apiKey.id, json.toString()).apply()
+        prefs().edit().putString(apiKey.id, json.toString()).apply()
     }
 
+    private suspend fun loadAll(): List<ApiKey> = loadAllFromPrefs(prefs())
+
     @Suppress("TooGenericExceptionCaught")
-    private fun loadAll(): List<ApiKey> {
+    private fun loadAllFromPrefs(prefs: SharedPreferences): List<ApiKey> {
         var corrupt = 0
-        val loaded =
+        val result =
             prefs.all
                 .mapNotNull { (_, value) ->
                     try {
@@ -212,7 +276,7 @@ class EncryptedApiKeyRepository(
                     }
                 }.sortedByDescending { it.createdAt }
         _corruptKeyCount.value = corrupt
-        return loaded
+        return result
     }
 
     /** Constants for [EncryptedApiKeyRepository]. */
@@ -231,6 +295,7 @@ class EncryptedApiKeyRepository(
         private const val JSON_KEY_STATUS = "status"
         private const val JSON_KEY_REFRESH_TOKEN = "refresh_token"
         private const val JSON_KEY_EXPIRES_AT = "expires_at"
+        private const val JSON_KEY_ACTIVE = "active"
 
         private fun parseApiKey(json: String): ApiKey {
             val obj = JSONObject(json)
@@ -243,6 +308,7 @@ class EncryptedApiKeyRepository(
                 status = parseKeyStatus(obj.optString(JSON_KEY_STATUS, KeyStatus.ACTIVE.name)),
                 refreshToken = obj.optString(JSON_KEY_REFRESH_TOKEN, ""),
                 expiresAt = obj.optLong(JSON_KEY_EXPIRES_AT, 0L),
+                isActive = obj.optBoolean(JSON_KEY_ACTIVE, false),
             )
         }
 

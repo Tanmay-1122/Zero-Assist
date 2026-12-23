@@ -129,9 +129,9 @@ _Screen recording coming soon — see [`docs/screenshots/README.md`](docs/screen
 <summary><b>🎙️ Voice Assistant</b></summary>
 <br>
 
-- Hands-free assistant popup, launchable via `ACTION_ASSIST`, the launcher, or a floating trigger.
-- Fully on-device speech recognition and synthesis (Piper ONNX TTS) — no cloud speech API required.
-- Wake-word detection with a dedicated foreground service and per-device voice profiles/tiers.
+- [Voice assistant](docs/screenshots/voice-states.png) with a live waveform, spoken replies and typing. Android Assist, **Open assistant**, the notification and hands-free wake all show the same dimmed, compact bottom panel. Use **Settings → Voice Assistant → Display over other apps** to allow that same panel to appear over other apps. Android Assist and **Open assistant** work over the app without that permission.
+- [Personal wake name](tools/wake/README.md): record four examples, test your voice, then enable hands-free listening. Wait for both notes before giving an English command. Detection and transcription run on the phone. Locked, hidden and incomplete commands require review after unlock.
+- In **Assistant voice**, preview and select **Phone voice** if Android has an offline English voice installed, or choose a downloaded or imported Piper voice. **Use text only** silences spoken replies. Manual mic dictation uses the configured Android speech service, which may use the network. Assistant requests follow your configured provider.
 
 </details>
 
@@ -387,6 +387,20 @@ CI runs all of the above on every push/PR, plus `cargo-deny` license/advisory ch
 ## ⚙️ Configuration
 
 Runtime engine configuration is built by the app UI (model routes, channels, gateway, memory, etc.) and composed with the additive overlay in [`zeroclaw-config/assets/overlay.toml`](zeroclaw-config/assets/overlay.toml), which is bundled as an app asset and applied before the daemon starts.
+
+### Composio account sign-in
+
+1. Open **Plugins → Composio → Sign in to Composio**. You can start with the plugin switched off.
+2. Choose Google or another supported sign-in method in the browser. Approve Zero-Assist and return to the app. Zero-Assist checks the [Composio Connect](https://docs.composio.dev/docs/composio-connect) tool list before enabling the plugin.
+3. In chat or the voice assistant, try **“Use Composio to list my connected apps.”** Existing chats get the tools on the next request. Gmail and other apps can require a separate approval link the first time you use them. Specify the account if you have more than one.
+
+The assistant can read data and perform actions within the permissions you granted. Tool inputs and results can pass through Composio and your configured AI provider. The app keeps Composio OAuth credentials in encrypted storage on this device and refreshes them as needed. An internet connection is required.
+
+Turn **Enabled** off to pause access. **Disconnect account** removes the local sign-in, disables the plugin and requests revocation from Composio. It leaves your app connections in Composio intact.
+
+For manual setup, select **Use an API key instead** and enable the plugin. You can enter a `ck_` consumer key or a legacy project key with a user ID. A saved key stays inactive during account sign-in and after disconnect until you explicitly enable manual access. CLI login keys (`uak_`) are unsupported.
+
+### Upstream configuration
 
 Upstream sync workflow (keeps project-local changes isolated from upstream):
 

@@ -730,5 +730,5 @@ private fun tabTextColor(selected: Boolean): Color =
     if (selected) {
         MaterialTheme.colorScheme.onSurface
     } else {
-        Color(0xFF9E9E9E)
+        MaterialTheme.colorScheme.onSurfaceVariant
     }

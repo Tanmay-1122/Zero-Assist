@@ -458,6 +458,72 @@ class LinuxSandboxManager(private val context: Context) {
         tmpPath = tmpPath,
     )
 
+    /**
+     * Creates an executor that exposes the account profile and helper files
+     * only for the account sandbox supervisor.
+     *
+     * The binds are deliberately absent from [createProotExecutor], so normal
+     * `sandbox_execute` calls cannot read the authenticated browser profile or
+     * modify the helper that runs with that profile mounted.
+     */
+    fun createAccountProotExecutor(
+        profileDir: File,
+        helperDir: File? = null,
+        accountTmpDir: File = File(profileDir.parentFile, "tmp"),
+        profileGuestPath: String = "/account",
+        helperGuestPath: String = "/opt/zeroclaw-account",
+    ): ProotExecutor {
+        val binds = mutableListOf(profileDir.absolutePath to profileGuestPath)
+        if (helperDir != null && helperDir.isDirectory) {
+            binds += helperDir.absolutePath to helperGuestPath
+        }
+        return ProotExecutor(
+            prootPath = prootPath,
+            libDir = systemNativeLibDir,
+            tallocDir = sandboxDir.absolutePath,
+            rootfsPath = rootfsPath,
+            homePath = homePath,
+            // Use an account-only tmp bind so the headless sandbox cannot see
+            // the X11 socket or browser temp files from the account display.
+            tmpPath = accountTmpDir.absolutePath,
+            extraBinds = binds,
+        )
+    }
+
+    /**
+     * Creates an executor for the optional XFCE Linux desktop supervisor.
+     *
+     * Only the persistent desktop workspace and the desktop helper directory
+     * are bind-mounted, together with a desktop-only tmp bind. The regular
+     * `sandbox_execute` executor and the Account Sandbox executor never
+     * receive these binds, so the desktop's X11 socket, D-Bus address, and
+     * helper cannot be reached from other sandbox paths.
+     */
+    fun createLinuxDesktopProotExecutor(
+        workspaceDir: File,
+        helperDir: File,
+        desktopTmpDir: File = File(workspaceDir.parentFile, "tmp"),
+        workspaceGuestPath: String = "/desktop",
+        helperGuestPath: String = "/opt/zeroclaw-desktop",
+    ): ProotExecutor {
+        val binds = mutableListOf(workspaceDir.absolutePath to workspaceGuestPath)
+        if (helperDir.isDirectory) {
+            binds += helperDir.absolutePath to helperGuestPath
+        }
+        return ProotExecutor(
+            prootPath = prootPath,
+            libDir = systemNativeLibDir,
+            tallocDir = sandboxDir.absolutePath,
+            rootfsPath = rootfsPath,
+            homePath = homePath,
+            tmpPath = desktopTmpDir.absolutePath,
+            extraBinds = binds,
+        )
+    }
+
+    /** Root directory that stores the Linux sandbox runtime. */
+    fun sandboxRootDir(): File = sandboxDir
+
     // ── Session shells ──────────────────────────────────────────────────────────
 
     private val shells = mutableMapOf<String, SessionShell>()

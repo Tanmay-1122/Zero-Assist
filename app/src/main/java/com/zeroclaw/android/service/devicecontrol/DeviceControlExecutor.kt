@@ -1,9 +1,7 @@
 package com.zeroclaw.android.service.devicecontrol
 
 import android.content.Context
-import android.content.Intent
 import android.net.Uri
-import android.provider.Settings
 import android.util.Log
 import java.util.Locale
 import kotlinx.coroutines.CancellationException
@@ -43,7 +41,7 @@ class DeviceControlExecutor(
         private const val TAG = "DeviceControlExec"
 
         /** Maximum follow-up actions per planner response (prevents blind execution). */
-        private const val MAX_FOLLOW_UP_ACTIONS = 4
+        private const val MAX_FOLLOW_UP_ACTIONS = ModelBackedDeviceControlPlanner.MAX_FOLLOW_UP_ACTIONS
 
         /** Maximum event-driven wait for UI transitions (ms). */
         private const val UI_CHANGE_TIMEOUT_MS = 3_000L
@@ -52,7 +50,7 @@ class DeviceControlExecutor(
         private const val MAX_BLIND_DELAY_MS = 300L
 
         /** Settle wait when a snapshot unexpectedly has no actionable nodes. */
-        private const val SETTLE_TIMEOUT_MS = 400L
+        private const val SETTLE_TIMEOUT_MS = 1_200L
 
         /** Post-recovery settle wait. */
         private const val RECOVERY_SETTLE_MS = 300L
@@ -63,9 +61,25 @@ class DeviceControlExecutor(
         /** Post-bootstrap-launch blind pause. */
         private const val BOOTSTRAP_SETTLE_MS = 200L
 
+        /** How long to wait for the accessibility service to connect. */
+        private const val SERVICE_WAIT_MS = 600L
+
+        /** How long to wait for the accessibility window state to populate. */
+        private const val ACTIVE_WINDOW_WAIT_MS = 700L
+
+        private const val ACTIVE_WINDOW_POLL_MS = 100L
+
         /** App name suffixes that indicate compound goals (e.g. "open chrome settings"). */
         private val APP_SUFFIX_INDICATORS = Regex(
             """\s+(?:settings|preferences|config|configuration|menu|info|information|details|about|help|account|profile|dashboard|manager|launcher|store|hub|center|panel|tab|page|screen|view|mode|search|dm|dms|chat|pro|plus|premium|lite|free|beta|dev|debug|test)$""",
+            RegexOption.IGNORE_CASE,
+        )
+
+        /** Action verbs inside a captured "app name" mean the goal is really
+         *  compound (e.g. "open Instagram search for Tanmay"). "Play Store"
+         *  is excluded because it is part of a legitimate app name. */
+        private val APP_ACTION_INDICATORS = Regex(
+            """\b(?:search|find|type|enter|message|text|send|call|click|tap|scroll|watch|download|install|buy|order|book|share|upload|post|comment|navigate|login|log\s*in|sign\s*in|play(?!\s*store))\b""",
             RegexOption.IGNORE_CASE,
         )
 
@@ -159,6 +173,9 @@ class DeviceControlExecutor(
         /** Cached node list matching the description above. */
         var cachedNodes: List<UiNodeSnapshot>? = null
 
+        /** Structured failure from the most recent OpenApp attempt, if any. */
+        var lastLaunchFailure: DeviceControlResult.Failure? = null
+
         fun invalidateScreenCache() {
             cachedScreenFingerprint = null
             cachedScreenDescription = null
@@ -169,14 +186,24 @@ class DeviceControlExecutor(
     suspend fun execute(goal: String): DeviceControlResult {
         val requestId = java.util.UUID.randomUUID().toString().take(8)
         val trace = DeviceControlPerformanceTrace(requestId, goal.hashCode())
-        startOverlayIfPermitted()
         Log.d(TAG, "[$requestId] execute goal='$goal' maxSteps=$maxSteps")
 
         trace.markCallbackEntry()
         DeviceControlMonitor.onControlStarted(goal, maxSteps)
 
         // ── PHASE: Accessibility diagnostics ──────────────────────────────
-        val service = serviceProvider()
+        var rawService = serviceProvider()
+        if (rawService == null) {
+            // The service may still be binding after the user just enabled it
+            // or after a process restart; give it a brief window to connect.
+            var waited = 0L
+            while (rawService == null && waited < SERVICE_WAIT_MS) {
+                delay(ACTIVE_WINDOW_POLL_MS)
+                waited += ACTIVE_WINDOW_POLL_MS
+                rawService = serviceProvider()
+            }
+        }
+        val service = rawService
         if (service == null) {
             val connected = DeviceControlAccessibilityService.connected.value
             Log.e(TAG, "[$requestId] ACCESSIBILITY_DISABLED: instance()=null connected=$connected")
@@ -193,10 +220,20 @@ class DeviceControlExecutor(
             return failure
         }
 
-        // Check if we have an active window (accessibility is fully operational)
-        val hasActiveWindow = service.currentPackage() != null
-        if (!hasActiveWindow) {
-            Log.w(TAG, "[$requestId] NO_ACTIVE_WINDOW: currentPackage()=null")
+        // Check if we have an active window (accessibility is fully operational).
+        // The service may have just connected or a window transition may still
+        // be settling, so poll briefly before declaring NO_ACTIVE_WINDOW.
+        var fgBefore = service.currentPackage()
+        if (fgBefore == null) {
+            var waited = 0L
+            while (fgBefore == null && waited < ACTIVE_WINDOW_WAIT_MS) {
+                delay(ACTIVE_WINDOW_POLL_MS)
+                waited += ACTIVE_WINDOW_POLL_MS
+                fgBefore = service.currentPackage()
+            }
+        }
+        if (fgBefore == null) {
+            Log.w(TAG, "[$requestId] NO_ACTIVE_WINDOW: currentPackage()=null after wait")
             trace.markFailure()
             trace.emit()
             val failure = DeviceControlResult.Failure(
@@ -210,7 +247,6 @@ class DeviceControlExecutor(
             return failure
         }
 
-        val fgBefore = service.currentPackage()
         Log.i(TAG, "[$requestId] accessibility_ok: fg=$fgBefore")
 
         // ── PHASE: Task context initialization ──────────────────────────────
@@ -353,6 +389,7 @@ class DeviceControlExecutor(
         trace.endSnapshot(snapStart)
 
         Log.d(TAG, "[$requestId] step=${index + 1} fp=${fingerprint.toLogString()} prev_fp=${state.lastFingerprint?.toLogString()}")
+        Log.d(TAG, "[$requestId] step=${index + 1} SCREEN: ${screenDesc.replace('\n', ' ').take(700)}")
 
         // ── Fingerprint-based loop detection ──────────────────────
         state.fingerprintHistory.add(fingerprint.contentHash)
@@ -399,18 +436,40 @@ class DeviceControlExecutor(
 
         Log.d(TAG, "[$requestId] step=${index + 1} action=${decision.action::class.simpleName} complete=${decision.isComplete} followUps=${decision.followUpActions.size} reasoning='${decision.reasoning.take(80)}'")
 
+        if (decision.action is DeviceAction.Failed) {
+            val msg = (decision.action as DeviceAction.Failed).message
+            Log.e(TAG, "[$requestId] PLANNER FAILED at step ${index + 1}: $msg")
+            trace.markFailure()
+            return DeviceControlResult.Failure(
+                message = msg,
+                steps = index + 1,
+                errorCode = DeviceControlResult.ErrorCode.PLANNER_FAILED,
+                retryable = true,
+            )
+        }
+
+        // ── Freshness gate ────────────────────────────────────────
+        // A planner call can take 10–30s. If the screen changed while the
+        // model was thinking, the chosen action and its node indices refer to
+        // an obsolete tree (e.g. a bottom sheet opened asynchronously).
+        // Discard the decision and replan from the current screen instead of
+        // executing a blind click/scroll against stale coordinates.
+        val freshFingerprint = service.snapshotFingerprint()
+        if (freshFingerprint.hasChanged(fingerprint)) {
+            Log.w(
+                TAG,
+                "[$requestId] step=${index + 1} screen changed during planning " +
+                    "(pre=${fingerprint.toLogString()} now=${freshFingerprint.toLogString()}); " +
+                    "discarding stale ${decision.action::class.simpleName} and replanning",
+            )
+            state.actionHistory.add("SCREEN_CHANGED during planning → replanned")
+            if (state.actionHistory.size > 15) state.actionHistory.removeAt(0)
+            state.invalidateScreenCache()
+            return null
+        }
+
         if (decision.action is DeviceAction.Done) {
             val msg = (decision.action as DeviceAction.Done).message
-            if (msg.startsWith("Planner failed")) {
-                Log.e(TAG, "[$requestId] PLANNER FAILED at step ${index + 1}: $msg")
-                trace.markFailure()
-                return DeviceControlResult.Failure(
-                    message = msg,
-                    steps = index + 1,
-                    errorCode = DeviceControlResult.ErrorCode.PLANNER_FAILED,
-                    retryable = true,
-                )
-            }
             Log.i(TAG, "[$requestId] GOAL COMPLETE (Done action) at step ${index + 1}: $msg")
             trace.markSuccess()
             return DeviceControlResult.Success(msg, index + 1)
@@ -425,6 +484,15 @@ class DeviceControlExecutor(
             state.lastResult = "Blocked repeated action on same screen."
             state.failures++
             state.lastAction = decision.action
+            if (state.failures >= 4) {
+                Log.w(TAG, "[$requestId] hard stop: ${state.failures} consecutive failures (loop blocked)")
+                trace.markFailure()
+                return DeviceControlResult.Failure(
+                    message = "Device control is stuck after repeated failures.",
+                    steps = index + 1,
+                    errorCode = DeviceControlResult.ErrorCode.STUCK,
+                )
+            }
             trace.addRecovery()
             val freshSnapStart = trace.beginSnapshot()
             val freshScreen = observer.describe(service, goal)
@@ -443,7 +511,7 @@ class DeviceControlExecutor(
         DeviceControlMonitor.onStepStarted(index + 1, actionDesc)
 
         val actionStart = trace.beginAction()
-        val actionSuccess = perform(service, decision.action, cachedNodes)
+        val actionSuccess = performPrimary(service, decision.action, cachedNodes, state)
         trace.endAction(actionStart)
         state.lastResult = if (actionSuccess) "Action succeeded" else "Action failed"
         state.lastAction = decision.action
@@ -523,6 +591,17 @@ class DeviceControlExecutor(
         state.failures++
         val actionEntry = formatActionEntry(decision.action, false)
         taskContext.failedActions.add(actionEntry)
+
+        // Surface structured app-launch failures (not installed, no launcher,
+        // launch error) directly to the outer agent instead of burning the
+        // recovery budget on a generic STUCK result.
+        state.lastLaunchFailure?.let { launchFailure ->
+            state.lastLaunchFailure = null
+            val failure = launchFailure.copy(steps = index + 1)
+            Log.w(TAG, "[$requestId] app launch failed: code=${failure.errorCode} msg=${failure.message}")
+            trace.markFailure()
+            return failure
+        }
 
         if (state.failures >= 4) {
             Log.w(TAG, "[$requestId] hard stop: ${state.failures} consecutive failures")
@@ -791,6 +870,11 @@ class DeviceControlExecutor(
             return null
         }
 
+        if (APP_ACTION_INDICATORS.containsMatchIn(appName)) {
+            Log.d(TAG, "[$requestId] compound goal with action verb detected '$appName', routing to planner")
+            return null
+        }
+
         Log.i(TAG, "[$requestId] terminal app fast path: OpenApp($appName)")
         val actionStart = trace.beginAction()
         val launchResult = launcher.launch(appName)
@@ -884,7 +968,55 @@ class DeviceControlExecutor(
         is DeviceAction.Wait -> "wait"
         is DeviceAction.ShareFile -> "share"
         is DeviceAction.Done -> "done"
+        is DeviceAction.Failed -> "failed"
         else -> action.javaClass.simpleName ?: ""
+    }
+
+    /**
+     * Executes the primary planner action, capturing structured app-launch
+     * failures so [handleActionFailure] can return them verbatim.
+     */
+    private suspend fun performPrimary(
+        service: DeviceControlServiceBridge,
+        action: DeviceAction,
+        cachedNodes: List<UiNodeSnapshot>?,
+        state: LoopState,
+    ): Boolean {
+        if (action !is DeviceAction.OpenApp) {
+            return perform(service, action, cachedNodes)
+        }
+        val result = launcher.launch(action.appName, action.packageName)
+        Log.d(
+            TAG,
+            "OpenApp '${action.appName}' pkg=${action.packageName} → success=${result.success} " +
+                "resolved=${result.packageName} fg=${result.diagnostics?.foregroundPackageAfterLaunch}",
+        )
+        if (!result.success) {
+            state.lastLaunchFailure = mapLaunchFailure(action, result)
+        }
+        return result.success
+    }
+
+    private fun mapLaunchFailure(
+        action: DeviceAction.OpenApp,
+        result: AppLauncher.LaunchResult,
+    ): DeviceControlResult.Failure {
+        val code = when (result.errorCode) {
+            DeviceControlResult.ErrorCode.APP_NOT_FOUND -> DeviceControlResult.ErrorCode.APP_NOT_FOUND
+            DeviceControlResult.ErrorCode.APP_NOT_LAUNCHABLE -> DeviceControlResult.ErrorCode.APP_NOT_LAUNCHABLE
+            DeviceControlResult.ErrorCode.APP_LAUNCH_FOREGROUND_MISMATCH ->
+                DeviceControlResult.ErrorCode.APP_LAUNCH_FOREGROUND_MISMATCH
+            DeviceControlResult.ErrorCode.APP_RESOLUTION_FAILED ->
+                DeviceControlResult.ErrorCode.APP_RESOLUTION_FAILED
+            else -> DeviceControlResult.ErrorCode.APP_LAUNCH_FAILED
+        }
+        return DeviceControlResult.Failure(
+            message = result.message.ifBlank { "Failed to open ${action.appName}." },
+            steps = 0,
+            errorCode = code,
+            retryable = result.retryable ||
+                code == DeviceControlResult.ErrorCode.APP_LAUNCH_FOREGROUND_MISMATCH,
+        )
     }
 
     private suspend fun perform(
@@ -911,6 +1043,7 @@ class DeviceControlExecutor(
         is DeviceAction.Wait -> { delay(action.millis.coerceIn(100, 10_000)); true }
         is DeviceAction.ShareFile -> fileShare.share(Uri.parse(action.uri), action.mimeType, action.targetPackage)
         is DeviceAction.Done -> true
+        is DeviceAction.Failed -> false
     }
 
     /**
@@ -924,22 +1057,5 @@ class DeviceControlExecutor(
         is DeviceAction.Scroll, is DeviceAction.Swipe -> 150
         is DeviceAction.PressEnter -> 200
         else -> 100
-    }
-
-    /**
-     * Starts the device-control overlay service when SYSTEM_ALERT_WINDOW is
-     * granted. The overlay self-dismisses once [DeviceControlMonitor] reports
-     * a terminal state; failure to start never blocks device control itself.
-     */
-    private fun startOverlayIfPermitted() {
-        if (!Settings.canDrawOverlays(appContext)) {
-            Log.w(TAG, "SYSTEM_ALERT_WINDOW not granted — overlay will be skipped")
-            return
-        }
-        try {
-            appContext.startService(Intent(appContext, DeviceControlOverlayService::class.java))
-        } catch (e: Exception) {
-            Log.w(TAG, "overlay service start failed: ${e.message}")
-        }
     }
 }

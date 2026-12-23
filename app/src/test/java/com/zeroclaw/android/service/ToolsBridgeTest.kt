@@ -227,6 +227,14 @@ class ToolsBridgeTest {
                                         inactiveReason = "",
                                     ),
                                     ToolSpec(
+                                        name = "linux_desktop",
+                                        description = "Linux desktop virtual display",
+                                        source = "linux-desktop",
+                                        parametersJson = """{"type":"object"}""",
+                                        isActive = false,
+                                        inactiveReason = "Linux Desktop GUI stack is not installed.",
+                                    ),
+                                    ToolSpec(
                                         name = "shell",
                                         description = "Unapproved app-owned shell override",
                                         source = "app-owned",
@@ -248,9 +256,11 @@ class ToolsBridgeTest {
 
             val result = bridge.listTools()
 
-            assertEquals(listOf("shell", "termux_run"), result.map { it.name })
+            assertEquals(listOf("shell", "termux_run", "linux_desktop"), result.map { it.name })
             assertEquals("built-in", result[0].source)
             assertEquals("termux", result[1].source)
+            assertEquals("linux-desktop", result[2].source)
+            assertTrue(!result[2].isActive)
         }
 
     /** Helper to construct an [FfiToolSpec] with sensible defaults. */

@@ -16,6 +16,8 @@ import androidx.core.content.ContextCompat
 interface VoiceWakeupServiceController {
     fun hasRecordAudioPermission(): Boolean
 
+    fun canShowNotifications(): Boolean = true
+
     fun startWakeup(): VoiceWakeupServiceCommandResult
 
     fun stopWakeup(): VoiceWakeupServiceCommandResult
@@ -48,6 +50,8 @@ class AndroidVoiceWakeupServiceController(
     override fun hasRecordAudioPermission(): Boolean =
         ContextCompat.checkSelfPermission(appContext, Manifest.permission.RECORD_AUDIO) ==
             PackageManager.PERMISSION_GRANTED
+
+    override fun canShowNotifications(): Boolean = appContext.canShowWakeNotifications()
 
     override fun startWakeup(): VoiceWakeupServiceCommandResult =
         runCatching {

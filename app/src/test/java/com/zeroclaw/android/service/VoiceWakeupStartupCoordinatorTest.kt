@@ -105,6 +105,19 @@ class VoiceWakeupStartupCoordinatorTest {
         }
 
     @Test
+    fun `saved request cannot start listening if review notifications have been disabled`() =
+        runTest(dispatcher) {
+            val controller = RecordingVoiceWakeupServiceController(recordAudioGranted = true, notificationsAllowed = false)
+            val detector = FakeVoiceWakeupDetector(readyWakeupStatus())
+            val coordinator = coordinator(InMemoryVoiceWakeupPreferences(true), detector, controller)
+
+            assertEquals(VoiceWakeupStartupReconcileResult.Blocked(WAKE_NOTIFICATION_REQUIRED_MESSAGE), coordinator.reconcile())
+            assertEquals(WAKE_NOTIFICATION_REQUIRED_MESSAGE, detector.failure)
+            assertEquals(0, controller.startCalls)
+            assertEquals(1, controller.stopCalls)
+        }
+
+    @Test
     fun `reconcile reports service startup failure`() =
         runTest(dispatcher) {
             val coordinator =
@@ -213,15 +226,18 @@ class VoiceWakeupStartupCoordinatorTest {
         initialStatus: VoiceWakeupDetectorStatus,
     ) : VoiceWakeupDetector {
         override val status = MutableStateFlow(initialStatus)
+        var failure: String? = null
 
-        override suspend fun startForegroundWakeup(): VoiceWakeupStartResult =
-            VoiceWakeupStartResult.Started
+        override fun reportStartFailure(message: String) {
+            failure = message
+        }
 
-        override suspend fun stopForegroundWakeup() = Unit
+        override suspend fun listen() = error("Only the foreground service may start listening.")
     }
 
     private class RecordingVoiceWakeupServiceController(
         private val recordAudioGranted: Boolean,
+        private val notificationsAllowed: Boolean = true,
         private val startResult: VoiceWakeupServiceCommandResult = VoiceWakeupServiceCommandResult.Accepted,
     ) : VoiceWakeupServiceController {
         var startCalls = 0
@@ -230,6 +246,7 @@ class VoiceWakeupStartupCoordinatorTest {
             private set
 
         override fun hasRecordAudioPermission(): Boolean = recordAudioGranted
+        override fun canShowNotifications(): Boolean = notificationsAllowed
 
         override fun startWakeup(): VoiceWakeupServiceCommandResult {
             startCalls += 1

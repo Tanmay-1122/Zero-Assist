@@ -270,6 +270,9 @@ fun Modifier.premiumPulse(
     minAlpha: Float = 0.6f,
     maxAlpha: Float = 1f
 ): Modifier {
+    // Battery-saver mode keeps the element static at full opacity instead of
+    // running a per-frame infinite transition (e.g. dashboard status dot).
+    if (com.zeroclaw.android.util.LocalPowerSaveMode.current) return this
     val infiniteTransition = rememberInfiniteTransition(label = "Pulse")
     val animAlpha by infiniteTransition.animateFloat(
         initialValue = maxAlpha,

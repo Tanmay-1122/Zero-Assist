@@ -9,7 +9,9 @@ package com.zeroclaw.android.service
 import com.zeroclaw.android.model.VoiceModel
 import com.zeroclaw.android.model.VoiceModelSource
 import com.zeroclaw.android.model.VoiceModelStatus
+import kotlinx.coroutines.async
 import kotlinx.coroutines.flow.MutableStateFlow
+import kotlinx.coroutines.flow.first
 import kotlinx.coroutines.test.runTest
 import org.junit.jupiter.api.Assertions.assertEquals
 import org.junit.jupiter.api.Assertions.assertFalse
@@ -19,6 +21,22 @@ import org.junit.jupiter.api.Test
 
 @DisplayName("LocalSpeechOutputAdapter")
 class LocalSpeechOutputAdapterTest {
+    @Test
+    fun `a cold phone voice waits for Android to be ready before delivering the first reply`() =
+        runTest {
+            val driver = FakeLocalSpeechOutputDriver(initialStatus = LocalSpeechEngineStatus.Initializing)
+            val adapter = LocalSpeechOutputAdapter(driver, phoneVoiceStatus = driver.status)
+            val catalog = LocalVoiceCatalogRepository()
+            catalog.offerPhoneVoice("en-IN")
+            val phone = requireNotNull(catalog.voice(LocalVoiceCatalogRepository.PHONE_VOICE_ID))
+            val answer = async { adapter.speak("Hello", phone) }
+            driver.status.subscriptionCount.first { it > 0 }
+            assertFalse(driver.wasSpeakCalled)
+            driver.status.value = LocalSpeechEngineStatus.Ready
+            assertEquals(SpeechSynthesisResult.Completed, answer.await())
+            assertEquals(listOf("Hello"), driver.spokenTexts)
+        }
+
     @Test
     fun `prepare resolves selected voice and warms local driver`() =
         runTest {

@@ -228,7 +228,12 @@ fun PluginDetailScreen(
             Spacer(modifier = Modifier.height(16.dp))
         }
 
-        if ((loadedPlugin.isInstalled && isOfficial) || pluginId == OfficialPlugins.LINUX_SANDBOX || pluginId == OfficialPlugins.TERMUX) {
+        if ((loadedPlugin.isInstalled && isOfficial) ||
+            pluginId == OfficialPlugins.LINUX_SANDBOX ||
+            pluginId == OfficialPlugins.TERMUX ||
+            pluginId == OfficialPlugins.ACCOUNT_SANDBOX ||
+            pluginId == OfficialPlugins.LINUX_DESKTOP
+        ) {
             CollapsibleSection(
                 title = "Configuration",
                 initiallyExpanded = true,

@@ -119,7 +119,7 @@ class LocalGreetingGenerator : GreetingGenerator {
             "Time to shine, {name}! {timeContext}",
             "Hello sunshine, {name}! {timeContext}",
             "What a great morning, {name}! {timeContext}",
-            "Morning glory, {name}! {timeContext}",
+            "A bright morning, {name}! {timeContext}",
             "Fresh start awaits, {name}! {timeContext}",
             "Let's make today count, {name}! {timeContext}",
             "Good day, {name}! {timeContext}",

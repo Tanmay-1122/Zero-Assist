@@ -41,14 +41,18 @@ import androidx.compose.material3.Text
 import androidx.compose.material3.TopAppBar
 import androidx.compose.material3.TopAppBarDefaults
 import androidx.compose.runtime.Composable
+import androidx.compose.runtime.DisposableEffect
 import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.remember
+import androidx.compose.runtime.rememberCoroutineScope
+import androidx.compose.runtime.rememberUpdatedState
 import androidx.compose.runtime.saveable.rememberSaveable
 import androidx.compose.runtime.setValue
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
+import androidx.compose.ui.focus.FocusRequester
 import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.text.font.FontWeight
@@ -66,8 +70,16 @@ import com.zeroclaw.android.model.AgentLiveState
 import com.zeroclaw.android.model.AgentStatus
 import com.zeroclaw.android.model.AgentRole
 import com.zeroclaw.android.ui.component.CameraPreviewSheet
+import com.zeroclaw.android.ui.component.CustomAnswerMode
+import com.zeroclaw.android.ui.component.CustomAnswerModeController
+import com.zeroclaw.android.ui.component.UserQuestionCard
+import com.zeroclaw.android.service.ChatSurface
+import com.zeroclaw.android.service.askuser.AskUserCoordinator
+import com.zeroclaw.android.service.askuser.PendingUserQuestion
 import com.zeroclaw.android.ui.history.ConversationHistoryDrawerHost
 import com.zeroclaw.android.ui.screen.terminal.StreamingState
+import com.zeroclaw.android.util.LocalPowerSaveMode
+import kotlinx.coroutines.launch
 
 /**
  * Group chat screen for the multi-agent conversation view.
@@ -80,24 +92,129 @@ fun AgentGroupChatScreen(
     initialInput: String? = null,
     viewModel: AgentGroupChatViewModel = viewModel(),
     onNavigateBack: () -> Unit,
-    onOpenConversation: (String) -> Unit = {},
     onNavigateToSettings: () -> Unit = {},
+    onOpenProposalEditor: (String) -> Unit = {},
     modifier: Modifier = Modifier,
 ) {
-    LaunchedEffect(familyId) {
-        viewModel.setFamilyId(familyId)
-    }
-
-    val chatState by viewModel.chatState.collectAsStateWithLifecycle()
-    val userInput by viewModel.userInputText.collectAsStateWithLifecycle()
-    val selectedMention by viewModel.selectedMentionTarget.collectAsStateWithLifecycle()
-    val pendingImages by viewModel.pendingImages.collectAsStateWithLifecycle()
-    val isProcessingImages by viewModel.isProcessingImages.collectAsStateWithLifecycle()
+    // Collect only the state this shell renders. Streaming messages and agent
+    // live states are collected by the leaf sections below so a token update
+    // never recomposes the composer, top bar, or the whole screen.
+    val pendingQuestion by viewModel.pendingQuestion.collectAsStateWithLifecycle()
     val cameraCaptureRequest by viewModel.cameraCaptureRequest.collectAsStateWithLifecycle()
     val screenCaptureRequest by viewModel.screenCaptureRequest.collectAsStateWithLifecycle()
+    val agentsById by viewModel.agentsById.collectAsStateWithLifecycle()
+    val boundFamilyId by viewModel.familyId.collectAsStateWithLifecycle()
     val app = LocalContext.current.applicationContext as ZeroClawApplication
-    val highlightedAgentName = highlightedAgentId?.let { chatState.agents[it]?.name }
+    val coordinator = app.chatConversationCoordinator
+    val visibilityOwner = remember { Any() }
+    val coroutineScope = rememberCoroutineScope()
+    val switchConversation: (String) -> Unit =
+        remember(app, viewModel, coordinator, coroutineScope, visibilityOwner) {
+            { requestedConversationId ->
+                coroutineScope.launch {
+                    val resolved =
+                        app.conversationSessionManager.switchToConversation(requestedConversationId)
+                    viewModel.bindConversation(resolved)
+                    coordinator.setVisibleConversation(resolved, visibilityOwner)
+                    coordinator.consumeOpenRequest(resolved)
+                }
+            }
+        }
+    val startNewChat: () -> Unit =
+        remember(app, viewModel, coordinator, coroutineScope, visibilityOwner) {
+            {
+                coroutineScope.launch {
+                    AskUserCoordinator.cancelPending()
+                    viewModel.customAnswerMode.clear()
+                    val nextConversationId =
+                        app.conversationSessionManager.startNewSession(viewModel.familyId.value)
+                    viewModel.bindConversation(nextConversationId)
+                    coordinator.setVisibleConversation(nextConversationId, visibilityOwner)
+                }
+            }
+        }
+
+    LaunchedEffect(familyId, coordinator, visibilityOwner) {
+        val resolvedFamilyId =
+            app.conversationSessionManager.switchToConversation(familyId)
+        viewModel.bindConversation(resolvedFamilyId)
+        coordinator.setVisibleConversation(resolvedFamilyId, visibilityOwner)
+        coordinator.consumeOpenRequest(resolvedFamilyId)
+    }
+
+    LaunchedEffect(boundFamilyId, coordinator, visibilityOwner) {
+        if (boundFamilyId.isNotBlank()) {
+            coordinator.setVisibleConversation(boundFamilyId, visibilityOwner)
+        }
+    }
+
+    val pendingOpenConversationId by
+        coordinator.pendingOpenConversationId.collectAsStateWithLifecycle()
+    val pendingOpenSurface by
+        coordinator.pendingOpenSurface.collectAsStateWithLifecycle()
+    LaunchedEffect(pendingOpenConversationId, pendingOpenSurface) {
+        if (pendingOpenSurface != ChatSurface.GROUP_CHAT) return@LaunchedEffect
+        val targetConversationId =
+            pendingOpenConversationId?.takeIf { it.isNotBlank() } ?: return@LaunchedEffect
+        if (targetConversationId == boundFamilyId) {
+            coordinator.consumeOpenRequest(targetConversationId)
+        } else {
+            switchConversation(targetConversationId)
+        }
+    }
+
+    DisposableEffect(boundFamilyId, coordinator, visibilityOwner) {
+        val visibleId = boundFamilyId
+        onDispose {
+            coordinator.clearVisibleConversation(visibleId, visibilityOwner)
+        }
+    }
+    val highlightedAgentName =
+        remember(highlightedAgentId, agentsById) {
+            highlightedAgentId?.let { agentsById[it]?.name }
+        }
     var initialInputConsumed by rememberSaveable(initialInput, highlightedAgentId) { mutableStateOf(false) }
+    val answerMode = viewModel.customAnswerMode
+    val chatInputFocusRequester = remember { FocusRequester() }
+
+    // Stable action references keep the composer and message list skippable.
+    val onInputChange = remember(viewModel) { { text: String -> viewModel.updateUserInput(text) } }
+    val onSendMessage =
+        remember(viewModel, answerMode) {
+            {
+                val answering = answerMode.activeQuestion
+                if (answering != null) {
+                    val answer = viewModel.userInputText.value.trim()
+                    if (answer.isNotEmpty()) {
+                        viewModel.submitQuestionCustom(answering.id, answer)
+                        viewModel.updateUserInput("")
+                        answerMode.clear()
+                    }
+                } else {
+                    viewModel.submitUserMessage(viewModel.userInputText.value)
+                }
+            }
+        }
+    val onMentionSelected = remember(viewModel) { { agent: Agent -> viewModel.selectMentionTarget(agent) } }
+    val onClearMention = remember(viewModel) { { viewModel.selectMentionTarget(null) } }
+    val onRemoveImage = remember(viewModel) { { index: Int -> viewModel.removeImage(index) } }
+    val onCancelAnswerMode = remember(answerMode) { { answerMode.clear() } }
+
+    // Hand the keyboard to the main composer when a card delegates its answer.
+    LaunchedEffect(answerMode.activeQuestion?.id) {
+        if (answerMode.activeQuestion != null) {
+            chatInputFocusRequester.requestFocus()
+        }
+    }
+
+    // Leave answer mode as soon as its question is answered, skipped, expired,
+    // replaced, or the chat is reset.
+    LaunchedEffect(pendingQuestion?.id) {
+        val active = answerMode.activeQuestion ?: return@LaunchedEffect
+        if (pendingQuestion?.id != active.id) {
+            answerMode.clear()
+        }
+    }
 
     val photoPickerLauncher = rememberLauncherForActivityResult(
         contract = ActivityResultContracts.PickMultipleVisualMedia(5),
@@ -106,15 +223,23 @@ fun AgentGroupChatScreen(
             viewModel.attachImages(uris)
         }
     }
+    val onAttachImages =
+        remember(photoPickerLauncher) {
+            {
+                photoPickerLauncher.launch(
+                    PickVisualMediaRequest(mediaType = ActivityResultContracts.PickVisualMedia.ImageOnly),
+                )
+            }
+        }
     val screenCaptureLauncher =
         rememberLauncherForActivityResult(ActivityResultContracts.StartActivityForResult()) { result ->
             viewModel.onScreenCapturePermissionResult(result.resultCode, result.data)
         }
 
-    LaunchedEffect(initialInput, highlightedAgentId, chatState.agents, initialInputConsumed) {
+    LaunchedEffect(initialInput, highlightedAgentId, agentsById, initialInputConsumed) {
         if (!initialInputConsumed && !initialInput.isNullOrBlank()) {
             viewModel.updateUserInput(initialInput)
-            val highlightedAgent = highlightedAgentId?.let(chatState.agents::get)
+            val highlightedAgent = highlightedAgentId?.let(agentsById::get)
             if (highlightedAgentId == null || highlightedAgent != null) {
                 highlightedAgent?.let(viewModel::selectMentionTarget)
                 initialInputConsumed = true
@@ -130,8 +255,8 @@ fun AgentGroupChatScreen(
     }
 
     ConversationHistoryDrawerHost(
-        onNewChat = viewModel::startNewChat,
-        onOpenConversation = onOpenConversation,
+        onNewChat = startNewChat,
+        onOpenConversation = switchConversation,
         onOpenSettings = onNavigateToSettings,
         modifier = modifier,
     ) { openDrawer ->
@@ -139,14 +264,11 @@ fun AgentGroupChatScreen(
             modifier = Modifier.fillMaxSize(),
             contentWindowInsets = WindowInsets(0.dp),
             topBar = {
-                GroupChatTopBar(
-                    agentCount = chatState.activeAgents.size,
-                    hasPendingApprovals = chatState.hasPendingApprovals,
-                    liveStates = chatState.liveStates,
+                AgentGroupChatTopBarSection(
+                    viewModel = viewModel,
                     highlightedAgentName = highlightedAgentName,
                     onOpenDrawer = openDrawer,
                     onNavigateBack = onNavigateBack,
-                    onAddAgent = {},
                 )
             },
         ) { paddingValues ->
@@ -159,48 +281,34 @@ fun AgentGroupChatScreen(
                     )
                     .padding(paddingValues),
             ) {
-                ActiveAgentsBar(
-                    agents = chatState.activeAgents,
-                    liveStates = chatState.liveStates,
+                AgentGroupChatActiveAgentsSection(
+                    viewModel = viewModel,
                     highlightedAgentId = highlightedAgentId,
                     modifier = Modifier
                         .fillMaxWidth()
                         .padding(horizontal = 12.dp, vertical = 8.dp),
                 )
 
-                AgentGroupChatMessageList(
-                    messages = chatState.messages,
-                    typingAgentIds = chatState.typingAgentIds,
-                    agentNameForId = { id -> id?.let { chatState.agents[it]?.name } ?: "Agent" },
-                    onApproveMessage = viewModel::approveMessage,
-                    onRejectMessage = viewModel::rejectMessage,
-                    liveStates = chatState.liveStates,
-                    masterAgentId = chatState.masterAgent?.id,
-                    masterStreamingState = chatState.masterStreamingState,
+                AgentGroupChatMessageSection(
+                    viewModel = viewModel,
+                    onOpenProposalEditor = onOpenProposalEditor,
                     modifier = Modifier
                         .fillMaxWidth()
                         .weight(1f),
                 )
 
-                if (pendingImages.isNotEmpty() || isProcessingImages) {
-                    PendingImagesStrip(
-                        images = pendingImages,
-                        isProcessing = isProcessingImages,
-                        onRemoveImage = viewModel::removeImage,
-                        modifier = Modifier.fillMaxWidth(),
-                    )
-                }
-
-                ChatInputBar(
-                    userInput = userInput,
-                    onInputChange = viewModel::updateUserInput,
-                    onSendMessage = { viewModel.submitUserMessage(userInput) },
-                    onAttachImages = { photoPickerLauncher.launch(PickVisualMediaRequest(mediaType = ActivityResultContracts.PickVisualMedia.ImageOnly)) },
-                    activeAgents = chatState.activeAgents,
-                    selectedMentionTarget = selectedMention,
-                    onMentionSelected = viewModel::selectMentionTarget,
-                    onClearMention = { viewModel.selectMentionTarget(null) },
-                    modifier = Modifier.fillMaxWidth(),
+                AgentGroupChatComposerSection(
+                    viewModel = viewModel,
+                    pendingQuestion = pendingQuestion,
+                    answerMode = answerMode,
+                    chatInputFocusRequester = chatInputFocusRequester,
+                    onInputChange = onInputChange,
+                    onSendMessage = onSendMessage,
+                    onAttachImages = onAttachImages,
+                    onMentionSelected = onMentionSelected,
+                    onClearMention = onClearMention,
+                    onRemoveImage = onRemoveImage,
+                    onCancelAnswerMode = onCancelAnswerMode,
                 )
             }
         }
@@ -212,6 +320,199 @@ fun AgentGroupChatScreen(
             onImageCaptured = viewModel::onCameraImageCaptured,
         )
     }
+}
+
+/**
+ * Top app bar wrapper that collects agent live states in isolation so status
+ * ticks do not recompose the message list or composer.
+ */
+@Composable
+private fun AgentGroupChatTopBarSection(
+    viewModel: AgentGroupChatViewModel,
+    highlightedAgentName: String?,
+    onOpenDrawer: () -> Unit,
+    onNavigateBack: () -> Unit,
+) {
+    val liveStates by viewModel.liveStates.collectAsStateWithLifecycle()
+    val activeAgents by viewModel.activeAgents.collectAsStateWithLifecycle()
+    val pendingApproval by viewModel.pendingApproval.collectAsStateWithLifecycle()
+    GroupChatTopBar(
+        agentCount = activeAgents.size,
+        hasPendingApprovals = pendingApproval != null,
+        liveStates = liveStates,
+        highlightedAgentName = highlightedAgentName,
+        onOpenDrawer = onOpenDrawer,
+        onNavigateBack = onNavigateBack,
+        onAddAgent = {},
+    )
+}
+
+/**
+ * Composer section that owns its own flow collection so keystrokes and image
+ * attachment updates only invalidate the input area, never the message list
+ * or the whole screen.
+ */
+@Composable
+private fun AgentGroupChatComposerSection(
+    viewModel: AgentGroupChatViewModel,
+    pendingQuestion: PendingUserQuestion?,
+    answerMode: CustomAnswerModeController,
+    chatInputFocusRequester: FocusRequester,
+    onInputChange: (String) -> Unit,
+    onSendMessage: () -> Unit,
+    onAttachImages: () -> Unit,
+    onMentionSelected: (Agent) -> Unit,
+    onClearMention: () -> Unit,
+    onRemoveImage: (Int) -> Unit,
+    onCancelAnswerMode: () -> Unit,
+) {
+    val userInput by viewModel.userInputText.collectAsStateWithLifecycle()
+    val selectedMention by viewModel.selectedMentionTarget.collectAsStateWithLifecycle()
+    val pendingImages by viewModel.pendingImages.collectAsStateWithLifecycle()
+    val isProcessingImages by viewModel.isProcessingImages.collectAsStateWithLifecycle()
+    val activeAgents by viewModel.activeAgents.collectAsStateWithLifecycle()
+
+    pendingQuestion?.let { question ->
+        val onSelectOption =
+            remember(question.id, answerMode) {
+                { index: Int ->
+                    answerMode.clearIfMatches(question.id)
+                    viewModel.submitQuestionOption(question.id, index)
+                }
+            }
+        val onSubmitCustom =
+            remember(question.id, answerMode) {
+                { answer: String ->
+                    answerMode.clearIfMatches(question.id)
+                    viewModel.submitQuestionCustom(question.id, answer)
+                }
+            }
+        val onSkip =
+            remember(question.id, answerMode) {
+                {
+                    answerMode.clearIfMatches(question.id)
+                    viewModel.skipQuestion(question.id)
+                }
+            }
+        val onRequestCustomAnswerMode = remember(answerMode) { answerMode::activate }
+        UserQuestionCard(
+            question = question,
+            onSelectOption = onSelectOption,
+            onSubmitCustom = onSubmitCustom,
+            onSkip = onSkip,
+            modifier =
+                Modifier.padding(horizontal = 12.dp, vertical = 6.dp),
+            customAnswerMode = CustomAnswerMode.Delegated,
+            onRequestCustomAnswerMode = onRequestCustomAnswerMode,
+            isBeingAnsweredElsewhere = answerMode.activeQuestion?.id == question.id,
+        )
+    }
+
+    if (pendingImages.isNotEmpty() || isProcessingImages) {
+        PendingImagesStrip(
+            images = pendingImages,
+            isProcessing = isProcessingImages,
+            onRemoveImage = onRemoveImage,
+            modifier = Modifier.fillMaxWidth(),
+        )
+    }
+
+    val activeAnswer = answerMode.activeQuestion
+    ChatInputBar(
+        userInput = userInput,
+        onInputChange = onInputChange,
+        onSendMessage = onSendMessage,
+        onAttachImages = onAttachImages,
+        activeAgents = if (activeAnswer != null) emptyList() else activeAgents,
+        selectedMentionTarget = if (activeAnswer != null) null else selectedMention,
+        onMentionSelected = onMentionSelected,
+        onClearMention = onClearMention,
+        hasImages = pendingImages.isNotEmpty(),
+        modifier = Modifier.fillMaxWidth(),
+        focusRequester = chatInputFocusRequester,
+        placeholder =
+            if (activeAnswer != null) {
+                "Type your own answer…"
+            } else {
+                "Type @ to mention an agent"
+            },
+        answerModeQuestion = activeAnswer?.question,
+        onCancelAnswerMode = onCancelAnswerMode,
+    )
+}
+
+/**
+ * Horizontal agent roster wrapper; isolates live-state updates from the rest of
+ * the screen.
+ */
+@Composable
+private fun AgentGroupChatActiveAgentsSection(
+    viewModel: AgentGroupChatViewModel,
+    highlightedAgentId: String?,
+    modifier: Modifier = Modifier,
+) {
+    val activeAgents by viewModel.activeAgents.collectAsStateWithLifecycle()
+    val liveStates by viewModel.liveStates.collectAsStateWithLifecycle()
+    ActiveAgentsBar(
+        agents = activeAgents,
+        liveStates = liveStates,
+        highlightedAgentId = highlightedAgentId,
+        modifier = modifier,
+    )
+}
+
+/**
+ * Message timeline wrapper that owns the per-token [AgentGroupChatViewModel.messages]
+ * collection so streaming chunks only invalidate the timeline, not the composer.
+ */
+@Composable
+private fun AgentGroupChatMessageSection(
+    viewModel: AgentGroupChatViewModel,
+    onOpenProposalEditor: (String) -> Unit,
+    modifier: Modifier = Modifier,
+) {
+    val messages by viewModel.messages.collectAsStateWithLifecycle()
+    val typingAgentIds by viewModel.typingAgentIds.collectAsStateWithLifecycle()
+    val agentsById by viewModel.agentsById.collectAsStateWithLifecycle()
+    val activeAgents by viewModel.activeAgents.collectAsStateWithLifecycle()
+    val liveStates by viewModel.liveStates.collectAsStateWithLifecycle()
+    val masterStreamingState by viewModel.masterStreamingState.collectAsStateWithLifecycle()
+    val proposals by viewModel.proposals.collectAsStateWithLifecycle()
+    val proactiveRoutinesEnabled by viewModel.proactiveRoutinesEnabled.collectAsStateWithLifecycle()
+    val allAgents by viewModel.allAgents.collectAsStateWithLifecycle()
+    val processingProposalIds by viewModel.processingProposalIds.collectAsStateWithLifecycle()
+
+    val agentNameForId =
+        remember(agentsById) {
+            { id: String? -> id?.let { agentsById[it]?.name } ?: "Agent" }
+        }
+    val masterAgentId =
+        remember(activeAgents) {
+            activeAgents.firstOrNull { it.isMaster || it.role == AgentRole.MASTER }?.id
+        }
+    val onApproveMessage = remember(viewModel) { { id: String -> viewModel.approveMessage(id) } }
+    val onRejectMessage = remember(viewModel) { { id: String -> viewModel.rejectMessage(id) } }
+    val onConfirmProposal = remember(viewModel) { { id: String -> viewModel.confirmProposal(id) } }
+    val onDismissProposal = remember(viewModel) { { id: String -> viewModel.dismissProposal(id) } }
+
+    AgentGroupChatMessageList(
+        messages = messages,
+        typingAgentIds = typingAgentIds,
+        agentNameForId = agentNameForId,
+        onApproveMessage = onApproveMessage,
+        onRejectMessage = onRejectMessage,
+        liveStates = liveStates,
+        masterAgentId = masterAgentId,
+        masterStreamingState = masterStreamingState,
+        proposals = proposals,
+        proactiveRoutinesEnabled = proactiveRoutinesEnabled,
+        proposalAgents = allAgents,
+        processingProposalIds = processingProposalIds,
+        onConfirmProposal = onConfirmProposal,
+        onEditProposal = onOpenProposalEditor,
+        onDismissProposal = onDismissProposal,
+        modifier = modifier,
+    )
 }
 
 @OptIn(ExperimentalMaterial3Api::class)
@@ -340,11 +641,16 @@ fun ActiveAgentsBar(
 ) {
     if (agents.isEmpty()) return
     val listState = rememberLazyListState()
+    val isPowerSave by rememberUpdatedState(LocalPowerSaveMode.current)
 
     LaunchedEffect(agents, highlightedAgentId) {
         val targetIndex = agents.indexOfFirst { it.id == highlightedAgentId }
         if (targetIndex >= 0) {
-            listState.animateScrollToItem(targetIndex)
+            if (isPowerSave) {
+                listState.scrollToItem(targetIndex)
+            } else {
+                listState.animateScrollToItem(targetIndex)
+            }
         }
     }
 

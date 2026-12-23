@@ -20,6 +20,7 @@ import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.height
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.size
+import androidx.compose.foundation.layout.width
 import androidx.compose.foundation.lazy.LazyColumn
 import androidx.compose.foundation.lazy.items
 import androidx.compose.foundation.shape.RoundedCornerShape
@@ -27,6 +28,8 @@ import androidx.compose.foundation.text.KeyboardOptions
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.filled.Add
 import androidx.compose.material.icons.filled.Delete
+import androidx.compose.material.icons.filled.ExpandLess
+import androidx.compose.material.icons.filled.ExpandMore
 import androidx.compose.material.icons.filled.Sync
 import androidx.compose.material.icons.filled.Verified
 import androidx.compose.material.icons.filled.Visibility
@@ -38,12 +41,10 @@ import androidx.compose.material.icons.outlined.Key
 import androidx.compose.material.icons.outlined.Memory
 import androidx.compose.material.icons.outlined.Upload
 import androidx.compose.material3.AlertDialog
-import androidx.compose.material3.Button
-import androidx.compose.material3.ButtonDefaults
-import androidx.compose.material3.Card
 import androidx.compose.material3.CardDefaults
 import androidx.compose.material3.Checkbox
 import androidx.compose.material3.FloatingActionButton
+import androidx.compose.material3.HorizontalDivider
 import androidx.compose.material3.Icon
 import androidx.compose.material3.IconButton
 import androidx.compose.material3.MaterialTheme
@@ -78,22 +79,30 @@ import androidx.compose.ui.unit.Dp
 import androidx.compose.ui.unit.dp
 import androidx.lifecycle.compose.collectAsStateWithLifecycle
 import androidx.lifecycle.viewmodel.compose.viewModel
+import com.zeroclaw.android.data.ProviderRegistry
 import com.zeroclaw.android.data.StorageHealth
+import com.zeroclaw.android.data.repository.canonicalProviderId
 import com.zeroclaw.android.data.validation.ProviderValidator
 import com.zeroclaw.android.data.validation.ValidationResult
 import com.zeroclaw.android.model.ApiKey
 import com.zeroclaw.android.model.KeyStatus
+import com.zeroclaw.android.model.ProviderCategory
+import com.zeroclaw.android.model.ProviderInfo
 import com.zeroclaw.android.model.isOAuthToken
 import com.zeroclaw.android.service.EngineState
-import com.zeroclaw.android.ui.component.EmptyState
 import com.zeroclaw.android.ui.component.ErrorCard
 import com.zeroclaw.android.ui.component.MaskedText
 import com.zeroclaw.android.ui.component.SetupBottomSheet
 import com.zeroclaw.android.ui.component.setup.ValidationIndicator
+import java.text.DateFormat
+import java.util.Date
 import kotlinx.coroutines.launch
 
 /** Minimum passphrase length required for export/import operations. */
 private const val MIN_PASSPHRASE_LENGTH = 8
+
+/** Number of trailing key characters used to identify a key in content descriptions. */
+private const val KEY_SUFFIX_LENGTH = 4
 
 /**
  * Aggregated state for the API keys content composable.
@@ -115,6 +124,19 @@ data class ApiKeysState(
 )
 
 /**
+ * All keys stored for a single provider, used by the expandable provider list.
+ *
+ * @property providerId Canonical provider identifier.
+ * @property displayName Human-readable provider name.
+ * @property keys Keys stored for the provider, newest first.
+ */
+private data class ProviderKeyGroup(
+    val providerId: String,
+    val displayName: String,
+    val keys: List<ApiKey>,
+)
+
+/**
  * API key list screen with masked display and action buttons.
  *
  * Thin stateful wrapper that collects ViewModel flows and delegates
@@ -129,6 +151,8 @@ data class ApiKeysState(
  *   importing a Claude Code `.credentials.json` file.
  * @param onNavigateToOnDeviceModels Callback to navigate to the on-device models screen.
  * @param onOnDeviceSelected Callback when the user selects on-device AI as the active connection.
+ * @param onNavigateToAddKeyForProvider Callback to add a key for a specific provider.
+ * @param onSetActiveKey Callback to make a stored key the active credential.
  * @param edgeMargin Horizontal padding based on window width size class.
  * @param apiKeysViewModel The [ApiKeysViewModel] for key management.
  * @param modifier Modifier applied to the root layout.
@@ -142,6 +166,8 @@ fun ApiKeysScreen(
     onImportCredentials: () -> Unit,
     onNavigateToOnDeviceModels: () -> Unit = {},
     onOnDeviceSelected: () -> Unit = {},
+    onNavigateToAddKeyForProvider: (String) -> Unit = {},
+    onSetActiveKey: (String) -> Unit = {},
     edgeMargin: Dp,
     apiKeysViewModel: ApiKeysViewModel = viewModel(),
     modifier: Modifier = Modifier,
@@ -202,6 +228,8 @@ fun ApiKeysScreen(
         onImportCredentials = onImportCredentials,
         onNavigateToOnDeviceModels = onNavigateToOnDeviceModels,
         onOnDeviceSelected = onOnDeviceSelected,
+        onNavigateToAddKeyForProvider = onNavigateToAddKeyForProvider,
+        onSetActiveKey = onSetActiveKey,
         modifier = modifier,
     )
 }
@@ -223,6 +251,8 @@ fun ApiKeysScreen(
  * @param onShowSnackbar Callback to show a snackbar message.
  * @param onExportResult Callback with the encrypted export payload.
  * @param onImportCredentials Callback to open the credentials file picker.
+ * @param onNavigateToAddKeyForProvider Callback to add a key for a specific provider.
+ * @param onSetActiveKey Callback to make a stored key the active credential.
  * @param modifier Modifier applied to the root layout.
  */
 @Suppress("CognitiveComplexMethod", "LongMethod", "LongParameterList")
@@ -246,6 +276,8 @@ internal fun ApiKeysContent(
     onImportCredentials: () -> Unit,
     onNavigateToOnDeviceModels: () -> Unit = {},
     onOnDeviceSelected: () -> Unit = {},
+    onNavigateToAddKeyForProvider: (String) -> Unit = {},
+    onSetActiveKey: (String) -> Unit = {},
     modifier: Modifier = Modifier,
 ) {
     var deleteTarget by remember { mutableStateOf<ApiKey?>(null) }
@@ -253,8 +285,34 @@ internal fun ApiKeysContent(
     var rotatingKeyId by remember { mutableStateOf<String?>(null) }
     var showExportDialog by remember { mutableStateOf(false) }
     var showImportDialog by remember { mutableStateOf(false) }
+    var expandedProviderIds by remember { mutableStateOf(emptySet<String>()) }
     val validationResults = remember { mutableStateMapOf<String, ValidationResult>() }
     val validationScope = rememberCoroutineScope()
+
+    val providerGroups =
+        remember(state.keys) {
+            state.keys
+                .groupBy { canonicalProviderId(it.provider) }
+                .map { (providerId, keys) ->
+                    ProviderKeyGroup(
+                        providerId = providerId,
+                        displayName =
+                            ProviderRegistry.findById(providerId)?.displayName
+                                ?: keys.first().provider,
+                        keys = keys,
+                    )
+                }.sortedBy { it.displayName.lowercase() }
+        }
+    val configuredProviderIds = remember(providerGroups) { providerGroups.map { it.providerId }.toSet() }
+    val availableProviders =
+        remember(configuredProviderIds) {
+            ProviderRegistry.allProviders
+                .filter {
+                    !it.internal &&
+                        it.category != ProviderCategory.ON_DEVICE &&
+                        it.id !in configuredProviderIds
+                }.sortedBy { it.displayName.lowercase() }
+        }
 
     LaunchedEffect(deleteTarget) {
         deleteTargetAgentCount = deleteTarget?.let { onCountAgentsForKey(it.id) } ?: 0
@@ -399,43 +457,94 @@ internal fun ApiKeysContent(
                 )
             }
 
-            items(
-                items = state.keys,
-                key = { it.id },
-                contentType = { "api_key" },
-            ) { apiKey ->
-                ApiKeyItem(
-                    apiKey = apiKey,
-                    isRevealed = state.revealedKeyId == apiKey.id,
-                    isUnused = apiKey.id in state.unusedKeyIds,
-                    isUnreachable = apiKey.id in state.unreachableKeyIds,
-                    validationResult =
-                        validationResults[apiKey.id]
-                            ?: ValidationResult.Idle,
-                    onRevealToggle = {
-                        if (state.revealedKeyId == apiKey.id) {
-                            onHideRevealedKey()
-                        } else {
-                            onRequestBiometric(apiKey.id)
-                        }
-                    },
-                    onEdit = { onNavigateToDetail(apiKey.id) },
-                    onRotate = { rotatingKeyId = apiKey.id },
-                    onDelete = { deleteTarget = apiKey },
-                    onValidate = {
-                        validationScope.launch {
-                            validationResults[apiKey.id] =
-                                ValidationResult.Loading
-                            validationResults[apiKey.id] =
-                                ProviderValidator.validate(
-                                    providerId = apiKey.provider.lowercase(),
-                                    apiKey = apiKey.key,
-                                    baseUrl = apiKey.baseUrl,
-                                )
-                        }
-                    },
+            item {
+                Text(
+                    text = "Providers",
+                    style = MaterialTheme.typography.titleMedium,
+                    fontWeight = FontWeight.SemiBold,
+                    modifier = Modifier.padding(top = 8.dp),
                 )
             }
+
+            if (providerGroups.isEmpty()) {
+                item {
+                    Text(
+                        text = "No API keys stored",
+                        style = MaterialTheme.typography.bodyMedium,
+                        color = MaterialTheme.colorScheme.onSurfaceVariant,
+                        modifier = Modifier.padding(vertical = 8.dp),
+                    )
+                }
+            } else {
+                items(
+                    items = providerGroups,
+                    key = { "provider_${it.providerId}" },
+                    contentType = { "provider" },
+                ) { group ->
+                    ProviderKeyCard(
+                        group = group,
+                        expanded = group.providerId in expandedProviderIds,
+                        revealedKeyId = state.revealedKeyId,
+                        unusedKeyIds = state.unusedKeyIds,
+                        unreachableKeyIds = state.unreachableKeyIds,
+                        validationResults = validationResults,
+                        onToggleExpand = {
+                            expandedProviderIds =
+                                if (group.providerId in expandedProviderIds) {
+                                    expandedProviderIds - group.providerId
+                                } else {
+                                    expandedProviderIds + group.providerId
+                                }
+                        },
+                        onAddKey = { onNavigateToAddKeyForProvider(group.providerId) },
+                        onSetActive = onSetActiveKey,
+                        onRevealToggle = { keyId ->
+                            if (state.revealedKeyId == keyId) {
+                                onHideRevealedKey()
+                            } else {
+                                onRequestBiometric(keyId)
+                            }
+                        },
+                        onEdit = { keyId -> onNavigateToDetail(keyId) },
+                        onRotate = { keyId -> rotatingKeyId = keyId },
+                        onDelete = { apiKey -> deleteTarget = apiKey },
+                        onValidate = { apiKey ->
+                            validationScope.launch {
+                                validationResults[apiKey.id] =
+                                    ValidationResult.Loading
+                                validationResults[apiKey.id] =
+                                    ProviderValidator.validate(
+                                        providerId = apiKey.provider.lowercase(),
+                                        apiKey = apiKey.key,
+                                        baseUrl = apiKey.baseUrl,
+                                    )
+                            }
+                        },
+                    )
+                }
+            }
+
+            if (availableProviders.isNotEmpty()) {
+                item {
+                    Text(
+                        text = "Add a provider",
+                        style = MaterialTheme.typography.titleMedium,
+                        fontWeight = FontWeight.SemiBold,
+                        modifier = Modifier.padding(top = 12.dp),
+                    )
+                }
+                items(
+                    items = availableProviders,
+                    key = { "available_${it.id}" },
+                    contentType = { "available_provider" },
+                ) { provider ->
+                    AvailableProviderRow(
+                        provider = provider,
+                        onAdd = { onNavigateToAddKeyForProvider(provider.id) },
+                    )
+                }
+            }
+
             item { Spacer(modifier = Modifier.height(80.dp)) }
         }
     }
@@ -805,75 +914,289 @@ private fun ImportPassphraseDialog(
 }
 
 /**
- * Single API key list item with masked value, action buttons, and inline validation.
+ * Expandable card for one provider showing every key stored for it.
  *
- * Shows a warning icon when the key status is [KeyStatus.INVALID],
- * an amber "Unused" label when no configured agent references the
- * key's provider, and an error-colored "Offline" label when the
- * key's base URL failed a reachability probe. A "Validate" button
- * triggers a live probe via [ProviderValidator] and displays the
- * result using [ValidationIndicator] below the key.
+ * The header displays the provider name and key count. Tapping it expands
+ * the card to reveal each stored key with reveal, rotate, delete, validate,
+ * and "Use" actions. The trailing `+` button adds another key for the same
+ * provider without leaving the screen.
+ *
+ * @param group Provider and its stored keys.
+ * @param expanded Whether the key list is currently expanded.
+ * @param revealedKeyId ID of the key whose value is revealed, or null.
+ * @param unusedKeyIds Key IDs not referenced by any agent.
+ * @param unreachableKeyIds Key IDs whose base URL failed a reachability probe.
+ * @param validationResults Inline validation results keyed by key ID.
+ * @param onToggleExpand Callback to expand or collapse the key list.
+ * @param onAddKey Callback to add another key for this provider.
+ * @param onSetActive Callback to make a key the active credential.
+ * @param onRevealToggle Callback to reveal or hide a key.
+ * @param onEdit Callback to edit a key.
+ * @param onRotate Callback to open the rotation dialog for a key.
+ * @param onDelete Callback to delete a key.
+ * @param onValidate Callback to validate a key.
+ */
+@Suppress("LongParameterList", "LongMethod")
+@Composable
+private fun ProviderKeyCard(
+    group: ProviderKeyGroup,
+    expanded: Boolean,
+    revealedKeyId: String?,
+    unusedKeyIds: Set<String>,
+    unreachableKeyIds: Set<String>,
+    validationResults: Map<String, ValidationResult>,
+    onToggleExpand: () -> Unit,
+    onAddKey: () -> Unit,
+    onSetActive: (String) -> Unit,
+    onRevealToggle: (String) -> Unit,
+    onEdit: (String) -> Unit,
+    onRotate: (String) -> Unit,
+    onDelete: (ApiKey) -> Unit,
+    onValidate: (ApiKey) -> Unit,
+) {
+    val effectiveActiveId =
+        group.keys.firstOrNull { it.isActive }?.id ?: group.keys.firstOrNull()?.id
+    val orderedKeys =
+        remember(group.keys, effectiveActiveId) {
+            group.keys.sortedWith(
+                compareByDescending<ApiKey> { it.id == effectiveActiveId }
+                    .thenByDescending { it.createdAt },
+            )
+        }
+    val keyCountLabel = if (group.keys.size == 1) "1 key" else "${group.keys.size} keys"
+    val activeKey = group.keys.firstOrNull { it.id == effectiveActiveId }
+    val hasInvalidKey = group.keys.any { it.status == KeyStatus.INVALID }
+    val hasUnreachableKey = group.keys.any { it.id in unreachableKeyIds }
+    val isUnused = activeKey != null && activeKey.id in unusedKeyIds
+
+    OutlinedCard(
+        modifier = Modifier.fillMaxWidth(),
+        colors =
+            CardDefaults.outlinedCardColors(
+                containerColor = MaterialTheme.colorScheme.surfaceContainerLow,
+            ),
+    ) {
+        Row(
+            modifier =
+                Modifier
+                    .fillMaxWidth()
+                    .clickable(onClick = onToggleExpand)
+                    .padding(start = 16.dp, end = 4.dp, top = 8.dp, bottom = 8.dp),
+            verticalAlignment = Alignment.CenterVertically,
+        ) {
+            Surface(
+                shape = RoundedCornerShape(10.dp),
+                color = MaterialTheme.colorScheme.secondaryContainer,
+                modifier = Modifier.size(40.dp),
+            ) {
+                Box(contentAlignment = Alignment.Center) {
+                    Icon(
+                        imageVector = Icons.Outlined.Key,
+                        contentDescription = null,
+                        tint = MaterialTheme.colorScheme.onSecondaryContainer,
+                        modifier = Modifier.size(20.dp),
+                    )
+                }
+            }
+            Spacer(modifier = Modifier.width(12.dp))
+            Column(modifier = Modifier.weight(1f)) {
+                Text(
+                    text = group.displayName,
+                    style = MaterialTheme.typography.titleSmall,
+                    fontWeight = FontWeight.SemiBold,
+                )
+                Row(
+                    verticalAlignment = Alignment.CenterVertically,
+                    horizontalArrangement = Arrangement.spacedBy(6.dp),
+                ) {
+                    Text(
+                        text = keyCountLabel,
+                        style = MaterialTheme.typography.bodySmall,
+                        color = MaterialTheme.colorScheme.onSurfaceVariant,
+                    )
+                    if (hasInvalidKey) {
+                        Icon(
+                            imageVector = Icons.Filled.Warning,
+                            contentDescription = "Contains a key that may be invalid",
+                            tint = MaterialTheme.colorScheme.error,
+                            modifier = Modifier.size(14.dp),
+                        )
+                    }
+                    if (hasUnreachableKey) {
+                        Text(
+                            text = "Offline",
+                            style = MaterialTheme.typography.bodySmall,
+                            color = MaterialTheme.colorScheme.error,
+                        )
+                    }
+                    if (isUnused) {
+                        Text(
+                            text = "Unused",
+                            style = MaterialTheme.typography.bodySmall,
+                            color = MaterialTheme.colorScheme.tertiary,
+                        )
+                    }
+                }
+            }
+            IconButton(
+                onClick = onAddKey,
+                modifier =
+                    Modifier.semantics {
+                        contentDescription = "Add ${group.displayName} key"
+                    },
+            ) {
+                Icon(
+                    imageVector = Icons.Filled.Add,
+                    contentDescription = null,
+                )
+            }
+            IconButton(
+                onClick = onToggleExpand,
+                modifier =
+                    Modifier.semantics {
+                        contentDescription =
+                            if (expanded) {
+                                "Collapse ${group.displayName} keys"
+                            } else {
+                                "Expand ${group.displayName} keys"
+                            }
+                    },
+            ) {
+                Icon(
+                    imageVector =
+                        if (expanded) {
+                            Icons.Filled.ExpandLess
+                        } else {
+                            Icons.Filled.ExpandMore
+                        },
+                    contentDescription = null,
+                )
+            }
+        }
+
+        if (expanded) {
+            HorizontalDivider(color = MaterialTheme.colorScheme.outlineVariant)
+            orderedKeys.forEach { apiKey ->
+                ProviderKeyRow(
+                    apiKey = apiKey,
+                    isActive = apiKey.id == effectiveActiveId,
+                    isRevealed = revealedKeyId == apiKey.id,
+                    isUnused = apiKey.id == effectiveActiveId && apiKey.id in unusedKeyIds,
+                    isUnreachable = apiKey.id in unreachableKeyIds,
+                    validationResult = validationResults[apiKey.id] ?: ValidationResult.Idle,
+                    onSetActive = { onSetActive(apiKey.id) },
+                    onRevealToggle = { onRevealToggle(apiKey.id) },
+                    onEdit = { onEdit(apiKey.id) },
+                    onRotate = { onRotate(apiKey.id) },
+                    onDelete = { onDelete(apiKey) },
+                    onValidate = { onValidate(apiKey) },
+                )
+            }
+            TextButton(
+                onClick = onAddKey,
+                modifier = Modifier.padding(horizontal = 8.dp),
+            ) {
+                Icon(
+                    imageVector = Icons.Filled.Add,
+                    contentDescription = null,
+                    modifier = Modifier.padding(end = 4.dp),
+                )
+                Text("Add another ${group.displayName} key")
+            }
+        }
+    }
+}
+
+/**
+ * One stored key inside an expanded provider card.
+ *
+ * The active key is highlighted with an "Active" badge; standby keys expose
+ * a "Use" action that promotes them to active. Tapping the row edits the key.
  *
  * @param apiKey The key to display.
+ * @param isActive Whether this key is the provider's active credential.
  * @param isRevealed Whether the key value is currently unmasked.
- * @param isUnused Whether no agent currently uses this key's provider.
+ * @param isUnused Whether the active key's provider is unused by any agent.
  * @param isUnreachable Whether the key's base URL failed a reachability probe.
  * @param validationResult Current inline validation state for this key.
+ * @param onSetActive Callback to make this key active.
  * @param onRevealToggle Callback to toggle reveal state.
- * @param onEdit Callback to navigate to edit screen.
+ * @param onEdit Callback to navigate to the edit screen.
  * @param onRotate Callback to open the key rotation dialog.
  * @param onDelete Callback to delete this key.
  * @param onValidate Callback to trigger credential validation.
  */
-@Suppress("LongParameterList")
+@Suppress("LongParameterList", "LongMethod")
 @Composable
-private fun ApiKeyItem(
+private fun ProviderKeyRow(
     apiKey: ApiKey,
+    isActive: Boolean,
     isRevealed: Boolean,
     isUnused: Boolean,
     isUnreachable: Boolean,
     validationResult: ValidationResult,
+    onSetActive: () -> Unit,
     onRevealToggle: () -> Unit,
     onEdit: () -> Unit,
     onRotate: () -> Unit,
     onDelete: () -> Unit,
     onValidate: () -> Unit,
 ) {
-    Card(
+    val addedLabel =
+        remember(apiKey.createdAt) {
+            if (apiKey.createdAt <= 0L) {
+                null
+            } else {
+                DateFormat
+                    .getDateInstance(DateFormat.MEDIUM)
+                    .format(Date(apiKey.createdAt))
+            }
+        }
+    val keySuffix = apiKey.key.trim().takeLast(KEY_SUFFIX_LENGTH).ifBlank { "OAuth" }
+    val providerLabel = ProviderRegistry.findById(apiKey.provider)?.displayName ?: apiKey.provider
+
+    Column(
         modifier =
             Modifier
                 .fillMaxWidth()
-                .clickable(onClick = onEdit),
-        colors =
-            CardDefaults.cardColors(
-                containerColor = MaterialTheme.colorScheme.surfaceContainerLow,
-            ),
+                .clickable(onClick = onEdit)
+                .padding(horizontal = 16.dp, vertical = 12.dp),
     ) {
-        Column(modifier = Modifier.padding(16.dp)) {
-            Row(
-                modifier = Modifier.fillMaxWidth(),
-                horizontalArrangement = Arrangement.SpaceBetween,
-                verticalAlignment = Alignment.CenterVertically,
-            ) {
+        Row(
+            modifier = Modifier.fillMaxWidth(),
+            verticalAlignment = Alignment.CenterVertically,
+            horizontalArrangement = Arrangement.SpaceBetween,
+        ) {
+            Column(modifier = Modifier.weight(1f)) {
                 Row(
                     verticalAlignment = Alignment.CenterVertically,
                     horizontalArrangement = Arrangement.spacedBy(8.dp),
                 ) {
                     Text(
-                        text = apiKey.provider,
-                        style = MaterialTheme.typography.titleSmall,
-                        color =
-                            if (apiKey.status == KeyStatus.INVALID) {
-                                MaterialTheme.colorScheme.error
-                            } else {
-                                MaterialTheme.colorScheme.onSurface
-                            },
+                        text = if (apiKey.isOAuthToken) "ChatGPT Login" else "API key",
+                        style = MaterialTheme.typography.labelMedium,
+                        color = MaterialTheme.colorScheme.onSurfaceVariant,
                     )
+                    if (isActive) {
+                        Surface(
+                            shape = RoundedCornerShape(50),
+                            color = MaterialTheme.colorScheme.primaryContainer,
+                        ) {
+                            Text(
+                                text = "Active",
+                                style = MaterialTheme.typography.labelSmall,
+                                fontWeight = FontWeight.Medium,
+                                color = MaterialTheme.colorScheme.onPrimaryContainer,
+                                modifier = Modifier.padding(horizontal = 8.dp, vertical = 2.dp),
+                            )
+                        }
+                    }
                     if (apiKey.status == KeyStatus.INVALID) {
                         Icon(
                             imageVector = Icons.Filled.Warning,
                             contentDescription = "Key may be invalid",
                             tint = MaterialTheme.colorScheme.error,
+                            modifier = Modifier.size(16.dp),
                         )
                     }
                     if (isUnreachable) {
@@ -891,103 +1214,181 @@ private fun ApiKeyItem(
                         )
                     }
                 }
-                Row {
-                    IconButton(
-                        onClick = onRevealToggle,
-                        modifier =
-                            Modifier.semantics {
-                                contentDescription =
-                                    if (isRevealed) "Hide key" else "Reveal key"
-                            },
-                    ) {
-                        Icon(
-                            imageVector =
-                                if (isRevealed) {
-                                    Icons.Filled.VisibilityOff
-                                } else {
-                                    Icons.Filled.Visibility
-                                },
-                            contentDescription = null,
-                        )
-                    }
-                    IconButton(
-                        onClick = onRotate,
-                        modifier =
-                            Modifier.semantics {
-                                contentDescription =
-                                    "Rotate ${apiKey.provider} key"
-                            },
-                    ) {
-                        Icon(
-                            imageVector = Icons.Filled.Sync,
-                            contentDescription = null,
-                        )
-                    }
-                    IconButton(
-                        onClick = onDelete,
-                        modifier =
-                            Modifier.semantics {
-                                contentDescription =
-                                    "Delete ${apiKey.provider} key"
-                            },
-                    ) {
-                        Icon(
-                            imageVector = Icons.Filled.Delete,
-                            contentDescription = null,
-                        )
-                    }
+                Spacer(modifier = Modifier.height(4.dp))
+                if (apiKey.isOAuthToken) {
+                    Text(
+                        text = "OAuth token",
+                        style = MaterialTheme.typography.bodyMedium,
+                        color = MaterialTheme.colorScheme.onSurfaceVariant,
+                    )
+                } else {
+                    MaskedText(
+                        text = apiKey.key,
+                        revealed = isRevealed,
+                    )
+                }
+                if (addedLabel != null) {
+                    Spacer(modifier = Modifier.height(2.dp))
+                    Text(
+                        text = "Added $addedLabel",
+                        style = MaterialTheme.typography.labelSmall,
+                        color = MaterialTheme.colorScheme.onSurfaceVariant,
+                    )
+                }
+                if (apiKey.expiresAt > 0L) {
+                    Spacer(modifier = Modifier.height(4.dp))
+                    ExpiryLabel(expiresAt = apiKey.expiresAt)
                 }
             }
-            Spacer(modifier = Modifier.height(4.dp))
-            if (apiKey.isOAuthToken) {
-                Text(
-                    text = "ChatGPT Login",
-                    style = MaterialTheme.typography.bodyMedium,
-                    color = MaterialTheme.colorScheme.onSurfaceVariant,
-                )
-            } else {
-                MaskedText(
-                    text = apiKey.key,
-                    revealed = isRevealed,
-                )
-            }
-            if (apiKey.expiresAt > 0L) {
-                Spacer(modifier = Modifier.height(4.dp))
-                ExpiryLabel(expiresAt = apiKey.expiresAt)
-            }
-            Spacer(modifier = Modifier.height(4.dp))
-            Row(
-                verticalAlignment = Alignment.CenterVertically,
-                modifier = Modifier.fillMaxWidth(),
-            ) {
+            if (!isActive) {
                 TextButton(
-                    onClick = onValidate,
-                    enabled = validationResult !is ValidationResult.Loading,
+                    onClick = onSetActive,
                     modifier =
                         Modifier.semantics {
                             contentDescription =
-                                "Validate ${apiKey.provider} key"
+                                "Use $providerLabel key ending $keySuffix"
                         },
                 ) {
-                    Icon(
-                        imageVector = Icons.Filled.Verified,
-                        contentDescription = null,
-                        modifier = Modifier.padding(end = 4.dp),
-                    )
-                    Text(
-                        text =
-                            if (validationResult is ValidationResult.Loading) {
-                                "Validating\u2026"
-                            } else {
-                                "Validate"
-                            },
-                    )
+                    Text("Use")
                 }
             }
-            if (validationResult !is ValidationResult.Idle) {
-                ValidationIndicator(
-                    result = validationResult,
-                    modifier = Modifier.fillMaxWidth(),
+        }
+        Spacer(modifier = Modifier.height(4.dp))
+        Row(
+            verticalAlignment = Alignment.CenterVertically,
+            modifier = Modifier.fillMaxWidth(),
+        ) {
+            IconButton(
+                onClick = onRevealToggle,
+                modifier =
+                    Modifier.semantics {
+                        contentDescription =
+                            if (isRevealed) {
+                                "Hide key ending $keySuffix"
+                            } else {
+                                "Reveal key ending $keySuffix"
+                            }
+                    },
+            ) {
+                Icon(
+                    imageVector =
+                        if (isRevealed) {
+                            Icons.Filled.VisibilityOff
+                        } else {
+                            Icons.Filled.Visibility
+                        },
+                    contentDescription = null,
+                )
+            }
+            IconButton(
+                onClick = onRotate,
+                modifier =
+                    Modifier.semantics {
+                        contentDescription =
+                            "Rotate $providerLabel key ending $keySuffix"
+                    },
+            ) {
+                Icon(
+                    imageVector = Icons.Filled.Sync,
+                    contentDescription = null,
+                )
+            }
+            IconButton(
+                onClick = onDelete,
+                modifier =
+                    Modifier.semantics {
+                        contentDescription =
+                            "Delete $providerLabel key ending $keySuffix"
+                    },
+            ) {
+                Icon(
+                    imageVector = Icons.Filled.Delete,
+                    contentDescription = null,
+                )
+            }
+            TextButton(
+                onClick = onValidate,
+                enabled = validationResult !is ValidationResult.Loading,
+                modifier =
+                    Modifier.semantics {
+                        contentDescription =
+                            "Validate $providerLabel key ending $keySuffix"
+                    },
+            ) {
+                Icon(
+                    imageVector = Icons.Filled.Verified,
+                    contentDescription = null,
+                    modifier = Modifier.padding(end = 4.dp),
+                )
+                Text(
+                    text =
+                        if (validationResult is ValidationResult.Loading) {
+                            "Validating\u2026"
+                        } else {
+                            "Validate"
+                        },
+                )
+            }
+        }
+        if (validationResult !is ValidationResult.Idle) {
+            ValidationIndicator(
+                result = validationResult,
+                modifier = Modifier.fillMaxWidth(),
+            )
+        }
+    }
+    HorizontalDivider(
+        color = MaterialTheme.colorScheme.outlineVariant.copy(alpha = 0.5f),
+        modifier = Modifier.padding(horizontal = 16.dp),
+    )
+}
+
+/**
+ * Compact row for a provider that has no stored keys.
+ *
+ * Tapping the row or its trailing `+` opens the add-key form with the
+ * provider pre-selected.
+ *
+ * @param provider Provider metadata from the registry.
+ * @param onAdd Callback to add a key for this provider.
+ */
+@Composable
+private fun AvailableProviderRow(
+    provider: ProviderInfo,
+    onAdd: () -> Unit,
+) {
+    OutlinedCard(
+        modifier =
+            Modifier
+                .fillMaxWidth()
+                .clickable(onClick = onAdd),
+        colors =
+            CardDefaults.outlinedCardColors(
+                containerColor = MaterialTheme.colorScheme.surfaceContainerLow,
+            ),
+    ) {
+        Row(
+            modifier =
+                Modifier
+                    .fillMaxWidth()
+                    .padding(start = 16.dp, end = 4.dp, top = 4.dp, bottom = 4.dp),
+            verticalAlignment = Alignment.CenterVertically,
+        ) {
+            Text(
+                text = provider.displayName,
+                style = MaterialTheme.typography.bodyLarge,
+                modifier = Modifier.weight(1f),
+            )
+            IconButton(
+                onClick = onAdd,
+                modifier =
+                    Modifier.semantics {
+                        contentDescription = "Add ${provider.displayName} key"
+                    },
+            ) {
+                Icon(
+                    imageVector = Icons.Filled.Add,
+                    contentDescription = null,
                 )
             }
         }

@@ -40,7 +40,6 @@ import androidx.compose.ui.Modifier
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.unit.Dp
 import androidx.compose.ui.unit.dp
-import androidx.compose.ui.graphics.Color
 import androidx.lifecycle.viewmodel.compose.viewModel
 import androidx.lifecycle.compose.collectAsStateWithLifecycle
 import com.zeroclaw.android.service.DownloadError
@@ -50,6 +49,8 @@ import com.zeroclaw.android.service.LocalModel
 import com.zeroclaw.android.service.estimateGpuMemoryMb
 import com.zeroclaw.android.service.calculateDevicePerformance
 import com.zeroclaw.android.service.DevicePerformance
+import com.zeroclaw.android.ui.theme.AppSuccess
+import com.zeroclaw.android.ui.theme.AppWarning
 import com.zeroclaw.android.ui.component.ErrorCard
 import com.zeroclaw.android.ui.component.SectionHeader
 import com.zeroclaw.android.ui.component.SettingsToggleRow
@@ -248,8 +249,8 @@ private fun ModelCard(
         DevicePerformance.POOR -> "May run slow / low RAM"
     }
     val perfColor = when (performance) {
-        DevicePerformance.GOOD -> Color(0xFF4CAF50)
-        DevicePerformance.OK -> Color(0xFFFF9800)
+        DevicePerformance.GOOD -> AppSuccess
+        DevicePerformance.OK -> AppWarning
         DevicePerformance.POOR -> MaterialTheme.colorScheme.error
     }
 

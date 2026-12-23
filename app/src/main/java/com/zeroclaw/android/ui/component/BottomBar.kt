@@ -1,10 +1,12 @@
 package com.zeroclaw.android.ui.component
 
 import androidx.compose.animation.animateColorAsState
+import androidx.compose.animation.core.AnimationSpec
 import androidx.compose.animation.core.Spring
-import androidx.compose.animation.core.spring
 import androidx.compose.animation.core.animateDpAsState
 import androidx.compose.animation.core.animateFloatAsState
+import androidx.compose.animation.core.spring
+import androidx.compose.animation.core.tween
 import androidx.compose.foundation.background
 import androidx.compose.foundation.clickable
 import androidx.compose.foundation.interaction.MutableInteractionSource
@@ -15,6 +17,7 @@ import androidx.compose.foundation.layout.Row
 import androidx.compose.foundation.layout.Spacer
 import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.height
+import androidx.compose.foundation.layout.navigationBarsPadding
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.size
 import androidx.compose.foundation.layout.width
@@ -30,10 +33,12 @@ import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
 import androidx.compose.ui.draw.scale
+import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
 import com.zeroclaw.android.navigation.TopLevelDestination
+import com.zeroclaw.android.util.LocalPowerSaveMode
 
 @Composable
 fun ZeroAssistBottomBar(
@@ -50,6 +55,7 @@ fun ZeroAssistBottomBar(
             modifier =
                 Modifier
                     .fillMaxWidth()
+                    .navigationBarsPadding()
                     .padding(horizontal = 8.dp, vertical = 6.dp)
                     .height(60.dp),
             horizontalArrangement = Arrangement.SpaceEvenly,
@@ -73,6 +79,13 @@ private fun PillNavItem(
     isSelected: Boolean,
     onClick: () -> Unit,
 ) {
+    val isPowerSave = LocalPowerSaveMode.current
+    val colorSpec: AnimationSpec<Color> =
+        if (isPowerSave) {
+            tween(durationMillis = 0)
+        } else {
+            spring()
+        }
     val containerColor by animateColorAsState(
         targetValue =
             if (isSelected) {
@@ -80,6 +93,7 @@ private fun PillNavItem(
             } else {
                 MaterialTheme.colorScheme.surface
             },
+        animationSpec = colorSpec,
         label = "NavContainerColor",
     )
 
@@ -90,18 +104,29 @@ private fun PillNavItem(
             } else {
                 MaterialTheme.colorScheme.onSurface.copy(alpha = 0.5f)
             },
+        animationSpec = colorSpec,
         label = "NavContentColor",
     )
 
     val pillWidth by animateDpAsState(
         targetValue = if (isSelected) 68.dp else 48.dp,
-        animationSpec = spring(dampingRatio = Spring.DampingRatioMediumBouncy),
+        animationSpec =
+            if (isPowerSave) {
+                tween(0)
+            } else {
+                spring(dampingRatio = Spring.DampingRatioMediumBouncy)
+            },
         label = "PillWidth",
     )
 
     val iconScale by animateFloatAsState(
         targetValue = if (isSelected) 1.1f else 1f,
-        animationSpec = spring(dampingRatio = Spring.DampingRatioMediumBouncy),
+        animationSpec =
+            if (isPowerSave) {
+                tween(0)
+            } else {
+                spring(dampingRatio = Spring.DampingRatioMediumBouncy)
+            },
         label = "IconScale",
     )
 

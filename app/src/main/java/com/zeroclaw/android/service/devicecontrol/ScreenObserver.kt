@@ -1,5 +1,7 @@
 package com.zeroclaw.android.service.devicecontrol
 
+import android.util.Log
+
 /**
  * Observes the current screen and produces compact, grounded descriptions
  * for the planner.
@@ -12,9 +14,13 @@ package com.zeroclaw.android.service.devicecontrol
  * - Compact per-node lines with supported actions
  */
 class ScreenObserver(
-    private val maxNodes: Int = 25,
+    private val maxNodes: Int = 35,
     private val maxLabelLength: Int = 40,
 ) {
+    private companion object {
+        const val TAG = "ScreenObserver"
+    }
+
     /**
      * Describes the current screen for the planner.
      *
@@ -37,7 +43,8 @@ class ScreenObserver(
             .filter { it.length >= 3 }
             .toSet()
 
-        // Rank nodes: actionable first, then text-bearing, then structural.
+        // Rank nodes: actionable first, then goal-relevant labels, then
+        // text-bearing, then structural.
         // Small trees skip sorting entirely; large trees sort lazily and
         // materialize only the top [maxNodes] entries.
         val ranked = if (nodes.size <= maxNodes) {
@@ -46,9 +53,11 @@ class ScreenObserver(
             nodes.asSequence()
                 .sortedWith(
                     compareByDescending<UiNodeSnapshot> { it.clickable || it.editable }
+                        .thenByDescending {
+                            it.label.isNotBlank() && keywords.any { kw -> it.label.contains(kw, true) }
+                        }
                         .thenByDescending { it.scrollable }
                         .thenByDescending { it.label.isNotBlank() }
-                        .thenByDescending { keywords.any { kw -> it.label.contains(kw, true) } }
                         .thenBy { it.depth },
                 )
                 .take(maxNodes)
@@ -76,6 +85,10 @@ class ScreenObserver(
             }
         }
 
+        Log.d(
+            TAG,
+            "screen pkg=$pkg total=${nodes.size} shown=${reIndexedNodes.size} fp=${fingerprint.toLogString()}",
+        )
         return Triple(description, fingerprint, reIndexedNodes)
     }
 

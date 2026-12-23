@@ -19,6 +19,7 @@ import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.height
 import androidx.compose.foundation.layout.padding
+import androidx.compose.foundation.layout.width
 import androidx.compose.material3.FilledTonalButton
 import androidx.compose.material3.LinearProgressIndicator
 import androidx.compose.material3.MaterialTheme
@@ -40,6 +41,7 @@ import com.zeroclaw.android.backup.BackupViewModel
 import androidx.lifecycle.compose.collectAsStateWithLifecycle
 import androidx.lifecycle.viewmodel.compose.viewModel
 import com.zeroclaw.android.data.channel.ChannelSetupSpecs
+import com.zeroclaw.android.ui.component.ChannelIcon
 import com.zeroclaw.android.ui.component.setup.ChannelSelectionGrid
 import com.zeroclaw.android.ui.component.setup.ChannelSetupFlow
 import com.zeroclaw.android.ui.component.setup.IdentityConfigFlow
@@ -433,6 +435,11 @@ private fun ChannelStepCollector(coordinator: OnboardingCoordinator) {
                                     contentDescription = label
                                 },
                     ) {
+                        ChannelIcon(
+                            type = type,
+                            size = 20.dp,
+                        )
+                        Spacer(modifier = Modifier.width(8.dp))
                         Text(label)
                     }
                     Spacer(modifier = Modifier.height(ProgressLabelSpacing))

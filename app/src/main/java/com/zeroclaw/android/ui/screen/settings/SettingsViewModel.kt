@@ -27,6 +27,7 @@ import kotlinx.coroutines.FlowPreview
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.flow.collect
 import kotlinx.coroutines.flow.debounce
+import kotlinx.coroutines.flow.distinctUntilChangedBy
 import kotlinx.coroutines.flow.drop
 import kotlinx.coroutines.flow.SharingStarted
 import kotlinx.coroutines.flow.StateFlow
@@ -88,6 +89,15 @@ class SettingsViewModel(
     private fun observeSettingsChanges() {
         viewModelScope.launch {
             repository.settings
+                // Account access is resolved per turn. Reload only when the daemon's
+                // configuration changes, including removal of an active legacy key.
+                .distinctUntilChangedBy {
+                    if (it.composioAccountSelected) {
+                        it.copy(composioEnabled = false, composioAccountSelected = false)
+                    } else {
+                        it
+                    }
+                }
                 .drop(1)
                 .debounce(SETTINGS_RELOAD_DEBOUNCE_MS)
                 .collect { updatedSettings ->
@@ -827,6 +837,26 @@ class SettingsViewModel(
 
     fun updateTermuxPreApprovedPatterns(patterns: String) {
         viewModelScope.launch { repository.setTermuxPreApprovedPatterns(patterns) }
+    }
+
+    /** @see com.zeroclaw.android.data.repository.SettingsRepository.setAccountSandboxEnabled */
+    fun updateAccountSandboxEnabled(enabled: Boolean) {
+        viewModelScope.launch { repository.setAccountSandboxEnabled(enabled) }
+    }
+
+    /** @see com.zeroclaw.android.data.repository.SettingsRepository.setAccountSandboxAllowedDomains */
+    fun updateAccountSandboxAllowedDomains(domains: String) {
+        viewModelScope.launch { repository.setAccountSandboxAllowedDomains(domains) }
+    }
+
+    /** @see com.zeroclaw.android.data.repository.SettingsRepository.setAccountSandboxMaxActionsPerHour */
+    fun updateAccountSandboxMaxActionsPerHour(max: Int) {
+        viewModelScope.launch { repository.setAccountSandboxMaxActionsPerHour(max) }
+    }
+
+    /** @see com.zeroclaw.android.data.repository.SettingsRepository.setLinuxDesktopEnabled */
+    fun updateLinuxDesktopEnabled(enabled: Boolean) {
+        viewModelScope.launch { repository.setLinuxDesktopEnabled(enabled) }
     }
 
 

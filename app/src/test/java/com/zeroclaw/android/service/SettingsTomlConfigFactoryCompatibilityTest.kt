@@ -17,6 +17,20 @@ import org.junit.jupiter.api.Test
 @DisplayName("SettingsTomlConfigFactory compatibility")
 class SettingsTomlConfigFactoryCompatibilityTest {
     @Test
+    fun `Composio account mode keeps manual credentials and account state out of daemon config`() {
+        val settings = AppSettings(
+            composioEnabled = true,
+            composioAccountSelected = true,
+            composioApiKey = "saved-project-key",
+        )
+        val toml = buildToml(settings)
+        assertFalse(toml.contains("saved-project-key"))
+        assertFalse(toml.contains("[composio]"))
+        assertFalse(toml.contains("composio_account"))
+        assertTrue(buildToml(settings.copy(composioAccountSelected = false)).contains("saved-project-key"))
+    }
+
+    @Test
     @DisplayName("representative app settings emit the ZeroClaw Master TOML surface")
     fun `representative app settings emit master toml surface`() {
         val toml = buildToml(representativeSettings(), openAiKey())
@@ -91,11 +105,12 @@ class SettingsTomlConfigFactoryCompatibilityTest {
     }
 
     @Test
-    @DisplayName("default settings explicitly disable upstream-default web tools")
-    fun `default settings explicitly disable upstream default web tools`() {
+    @DisplayName("web tools reflect Android defaults and explicit browser opt-out")
+    fun `web tools reflect Android defaults and explicit browser opt out`() {
         val toml = buildToml(AppSettings())
 
-        assertSectionContains(toml, "browser", "enabled = false")
+        assertSectionContains(toml, "browser", "enabled = true")
+        assertSectionContains(buildToml(AppSettings(browserEnabled = false)), "browser", "enabled = false")
         assertSectionContains(toml, "http_request", "enabled = false")
         assertSectionContains(toml, "web_fetch", "enabled = false")
         assertSectionContains(toml, "web_search", "enabled = false")
@@ -119,6 +134,7 @@ class SettingsTomlConfigFactoryCompatibilityTest {
                 "defaultModel",
                 "defaultTemperature",
                 "compactContext",
+                "maxToolIterations",
                 "costEnabled",
                 "dailyLimitUsd",
                 "monthlyLimitUsd",
@@ -166,6 +182,18 @@ class SettingsTomlConfigFactoryCompatibilityTest {
                 "composioEnabled",
                 "composioApiKey",
                 "composioEntityId",
+                "mcpEnabled",
+                "mcpServersJson",
+                "googleWorkspaceEnabled",
+                "googleWorkspaceAllowedServices",
+                "googleWorkspaceAuditLog",
+                "prootBrowserEnabled",
+                "prootBrowserDistro",
+                "prootBrowserBackend",
+                "prootBrowserSessionName",
+                "prootBrowserChromeDriverPort",
+                "prootBrowserAllowedDomains",
+                "prootBrowserMaxActionsPerHour",
                 "browserEnabled",
                 "browserAllowedDomains",
                 "httpRequestEnabled",
@@ -227,6 +255,19 @@ class SettingsTomlConfigFactoryCompatibilityTest {
         val androidOnlyFields =
             setOf(
                 "autoStartOnBoot",
+                "composioAccountSelected",
+                "mcpDeferredLoading", // Forced off by SettingsTomlConfigFactory.
+                "proactiveRoutinesEnabled",
+                "linuxSandboxEnabled",
+                "linuxSandboxTimeoutSecs",
+                "termuxEnabled",
+                "termuxPermissionTier",
+                "termuxShowTerminalLog",
+                "termuxPreApprovedPatterns",
+                "accountSandboxEnabled",
+                "accountSandboxAllowedDomains",
+                "accountSandboxMaxActionsPerHour",
+                "linuxDesktopEnabled",
                 "lockEnabled",
                 "lockTimeoutMinutes",
                 "pinHash",

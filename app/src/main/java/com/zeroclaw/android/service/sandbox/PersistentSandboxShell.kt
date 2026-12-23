@@ -14,7 +14,6 @@ import kotlinx.coroutines.SupervisorJob
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.sync.Mutex
-import kotlinx.coroutines.sync.withLock
 import kotlinx.coroutines.withTimeoutOrNull
 import java.io.File
 import java.util.concurrent.atomic.AtomicReference
@@ -48,6 +47,7 @@ class PersistentSandboxShell(
     @Volatile private var handle: ProotHandle? = null
 
     @Volatile private var bashPid: Int? = null
+    @Volatile private var lastCwd: String = "/root"
     private var watchdog: Job? = null
     private val currentSink = AtomicReference<CommandSink?>(null)
 
@@ -69,59 +69,81 @@ class PersistentSandboxShell(
 
     /**
      * Run a single command in the persistent shell. Suspends until the
-     * sentinel is observed, the per-command timeout fires, or the shell dies.
+     * sentinel is observed, the timeout fires, or the shell dies.
      * Concurrent calls are serialized by an internal mutex.
+     *
+     * [timeoutSeconds] is the total budget for both waiting for the shell to
+     * become free and running the command. If the shell is still busy with a
+     * previous command when the budget runs out, a busy result is returned
+     * instead of queueing until the HTTP client times out.
      */
     suspend fun run(
         command: String,
         timeoutSeconds: Long,
         onStdout: ((String) -> Unit)? = null,
         onStderr: ((String) -> Unit)? = null,
-    ): Map<String, Any> = mutex.withLock {
-        ensureShell()
-        // Wait for PID probe — if it doesn't arrive, shell is broken; retry once.
-        if (bashPid == null) {
-            withTimeoutOrNull(2.seconds) { while (bashPid == null && handle != null) delay(50.milliseconds) }
-            if (bashPid == null) {
-                reset()
-                ensureShell()
-                withTimeoutOrNull(2.seconds) { while (bashPid == null && handle != null) delay(50.milliseconds) }
-            }
+    ): Map<String, Any> {
+        val budgetMs = timeoutSeconds.coerceAtLeast(1L) * 1000L
+        val startedAtMs = System.nanoTime() / 1_000_000L
+        val locked = withTimeoutOrNull(budgetMs.milliseconds) {
+            mutex.lock()
+            true
+        } ?: false
+        if (!locked) {
+            return busyMap(timeoutSeconds)
         }
-        val nonce = randomNonce()
-        val sink = CommandSink(nonce = nonce, onStdout = onStdout, onStderr = onStderr)
-        currentSink.set(sink)
-
-        val cmdFile = File(tmpPath, ".zero_cmd_$nonce")
         try {
-            cmdFile.writeText(command)
-        } catch (e: Exception) {
-            currentSink.set(null)
-            return@withLock errorMap(stderr = "Failed to stage command: ${e.message}")
-        }
-
-        // Source the user command (preserves cwd/env), capture exit, emit sentinel.
-        val line = ". /tmp/.zero_cmd_$nonce; __zero_st=\$?; rm -f /tmp/.zero_cmd_$nonce; " +
-            "printf '\\n\\036%s\\037%d\\037%d\\037%s\\036\\n' '$nonce' \"\$__zero_st\" \"\$\$\" \"\$PWD\" >&2"
-        handle?.writeInput(line)
-
-        val result = withTimeoutOrNull(timeoutSeconds.seconds) { sink.done.await() }
-        if (result == null) {
-            cancelForeground()
-            val recovered = withTimeoutOrNull(2.seconds) { sink.done.await() }
-            currentSink.set(null)
-            if (recovered == null) {
-                reset()
-                return@withLock timeoutMap(sink, stderr = "Command timed out and shell was reset")
+            ensureShell()
+            // Wait for PID probe — if it doesn't arrive, shell is broken; retry once.
+            if (bashPid == null) {
+                withTimeoutOrNull(2.seconds) { while (bashPid == null && handle != null) delay(50.milliseconds) }
+                if (bashPid == null) {
+                    reset()
+                    ensureShell()
+                    withTimeoutOrNull(2.seconds) { while (bashPid == null && handle != null) delay(50.milliseconds) }
+                }
             }
-            return@withLock buildResult(sink, recovered, timedOut = true)
+            val remainingMs = budgetMs - (System.nanoTime() / 1_000_000L - startedAtMs)
+            if (remainingMs <= 0L) {
+                return busyMap(timeoutSeconds)
+            }
+            val nonce = randomNonce()
+            val sink = CommandSink(nonce = nonce, onStdout = onStdout, onStderr = onStderr)
+            currentSink.set(sink)
+
+            val cmdFile = File(tmpPath, ".zero_cmd_$nonce")
+            try {
+                cmdFile.writeText(command)
+            } catch (e: Exception) {
+                currentSink.set(null)
+                return errorMap(stderr = "Failed to stage command: ${e.message}")
+            }
+
+            // Source the user command (preserves cwd/env), capture exit, emit sentinel.
+            val line = ". /tmp/.zero_cmd_$nonce; __zero_st=\$?; rm -f /tmp/.zero_cmd_$nonce; " +
+                "printf '\\n\\036%s\\037%d\\037%d\\037%s\\036\\n' '$nonce' \"\$__zero_st\" \"\$\$\" \"\$PWD\" >&2"
+            handle?.writeInput(line)
+
+            val result = withTimeoutOrNull(remainingMs.milliseconds) { sink.done.await() }
+            if (result == null) {
+                cancelForeground()
+                val recovered = withTimeoutOrNull(2.seconds) { sink.done.await() }
+                currentSink.set(null)
+                if (recovered == null) {
+                    reset()
+                    return timeoutMap(sink, stderr = "Command timed out and shell was reset")
+                }
+                return buildResult(sink, recovered, timedOut = true)
+            }
+            currentSink.set(null)
+            if (result.shellDied) {
+                return buildResult(sink, result, shellDied = true)
+            }
+            bashPid = result.bashPid
+            return buildResult(sink, result)
+        } finally {
+            mutex.unlock()
         }
-        currentSink.set(null)
-        if (result.shellDied) {
-            return@withLock buildResult(sink, result, shellDied = true)
-        }
-        bashPid = result.bashPid
-        return@withLock buildResult(sink, result)
     }
 
     /**
@@ -229,6 +251,7 @@ class PersistentSandboxShell(
         timedOut: Boolean = false,
         shellDied: Boolean = false,
     ): Map<String, Any> {
+        if (result.cwd.isNotEmpty()) lastCwd = result.cwd
         val stderr = if (shellDied || result.shellDied) {
             val tail = sink.stderrBuf.toString()
             if (tail.isEmpty()) "Shell session ended" else "$tail\nShell session ended"
@@ -254,6 +277,19 @@ class PersistentSandboxShell(
         "timed_out" to true,
         "cwd" to "/root",
         "shell_died" to true,
+    )
+
+    private fun busyMap(timeoutSeconds: Long): Map<String, Any> = mapOf(
+        "success" to false,
+        "stdout" to "",
+        "stderr" to "Sandbox shell is busy running another command; waited ${timeoutSeconds}s " +
+            "without starting. The command was NOT run. Retry when the previous command " +
+            "completes, or use background=true for long-running work.",
+        "exit_code" to -1,
+        "timed_out" to false,
+        "cwd" to lastCwd,
+        "shell_died" to false,
+        "busy" to true,
     )
 
     private fun errorMap(stderr: String): Map<String, Any> = mapOf(

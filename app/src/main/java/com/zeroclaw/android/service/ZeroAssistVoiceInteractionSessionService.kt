@@ -10,7 +10,7 @@ import android.os.Bundle
 import android.service.voice.VoiceInteractionSession
 import android.service.voice.VoiceInteractionSessionService
 
-/** Creates the popup-only assistant session for Android's official Assist surface. */
+/** Creates the voice session for Android's Assist surface. */
 class ZeroAssistVoiceInteractionSessionService : VoiceInteractionSessionService() {
     override fun onNewSession(args: Bundle?): VoiceInteractionSession =
         ZeroAssistVoiceInteractionSession(this)

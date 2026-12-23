@@ -13,6 +13,8 @@ import kotlinx.coroutines.flow.first
 import kotlinx.coroutines.test.runTest
 import org.json.JSONObject
 import org.junit.jupiter.api.Assertions.assertEquals
+import org.junit.jupiter.api.Assertions.assertFalse
+import org.junit.jupiter.api.Assertions.assertTrue
 import org.junit.jupiter.api.DisplayName
 import org.junit.jupiter.api.Test
 
@@ -331,5 +333,102 @@ class EncryptedApiKeyRepositoryTest {
             val keys = repo.keys.first()
             assertEquals("", keys[0].refreshToken)
             assertEquals(0L, keys[0].expiresAt)
+        }
+
+    @Test
+    @DisplayName("save persists active flag")
+    fun `save persists active flag`() =
+        runTest {
+            val prefs = TestSharedPreferences()
+            val repo = EncryptedApiKeyRepository(prefsOverride = prefs)
+            repo.save(
+                com.zeroclaw.android.model.ApiKey(
+                    id = "1",
+                    provider = "OpenAI",
+                    key = "sk-test",
+                ),
+            )
+
+            val stored = JSONObject(prefs.getString("1", "{}") ?: "{}")
+            assertTrue(stored.getBoolean("active"))
+        }
+
+    @Test
+    @DisplayName("load parses active flag from stored JSON")
+    fun `load parses active flag from stored JSON`() =
+        runTest {
+            val prefs = TestSharedPreferences()
+            prefs
+                .edit()
+                .putString(
+                    "key1",
+                    JSONObject()
+                        .apply {
+                            put("id", "key1")
+                            put("provider", "OpenAI")
+                            put("key", "sk-test")
+                            put("created_at", 1000L)
+                            put("active", true)
+                        }.toString(),
+                ).apply()
+
+            val repo = EncryptedApiKeyRepository(prefsOverride = prefs)
+            val keys = repo.keys.first()
+            assertTrue(keys[0].isActive)
+        }
+
+    @Test
+    @DisplayName("missing active field defaults to false for backward compat")
+    fun `missing active field defaults to false for backward compat`() =
+        runTest {
+            val prefs = TestSharedPreferences()
+            prefs
+                .edit()
+                .putString(
+                    "key1",
+                    JSONObject()
+                        .apply {
+                            put("id", "key1")
+                            put("provider", "OpenAI")
+                            put("key", "sk-test")
+                            put("created_at", 1000L)
+                        }.toString(),
+                ).apply()
+
+            val repo = EncryptedApiKeyRepository(prefsOverride = prefs)
+            assertFalse(repo.keys.first()[0].isActive)
+        }
+
+    @Test
+    @DisplayName("stores multiple keys per provider and switches active key")
+    fun `stores multiple keys per provider and switches active key`() =
+        runTest {
+            val prefs = TestSharedPreferences()
+            val repo = EncryptedApiKeyRepository(prefsOverride = prefs)
+            repo.save(
+                com.zeroclaw.android.model.ApiKey(
+                    id = "1",
+                    provider = "openai",
+                    key = "sk-one",
+                    createdAt = 1L,
+                ),
+            )
+            repo.save(
+                com.zeroclaw.android.model.ApiKey(
+                    id = "2",
+                    provider = "openai",
+                    key = "sk-two",
+                    createdAt = 2L,
+                ),
+            )
+
+            assertEquals(2, repo.getAllByProvider("openai").size)
+            assertEquals("1", repo.getByProvider("openai")?.id)
+
+            repo.setActiveKey("openai", "2")
+
+            assertEquals("2", repo.getByProvider("openai")?.id)
+            assertFalse(JSONObject(prefs.getString("1", "{}") ?: "{}").getBoolean("active"))
+            assertTrue(JSONObject(prefs.getString("2", "{}") ?: "{}").getBoolean("active"))
         }
 }

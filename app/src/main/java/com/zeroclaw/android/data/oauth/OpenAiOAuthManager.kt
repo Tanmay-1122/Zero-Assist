@@ -10,9 +10,6 @@ import java.io.IOException
 import java.net.HttpURLConnection
 import java.net.URL
 import java.net.URLEncoder
-import java.security.MessageDigest
-import java.security.SecureRandom
-import java.util.Base64
 import kotlinx.coroutines.CoroutineDispatcher
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.withContext
@@ -79,12 +76,6 @@ object OpenAiOAuthManager {
     /** OAuth scopes requested during authorization. */
     private const val SCOPES = "openid profile email offline_access"
 
-    /** Number of random bytes for the PKCE code verifier. */
-    private const val CODE_VERIFIER_BYTE_LENGTH = 64
-
-    /** Number of random bytes for the CSRF state nonce. */
-    private const val STATE_NONCE_BYTE_LENGTH = 24
-
     /** HTTP connection timeout in milliseconds. */
     private const val CONNECT_TIMEOUT_MS = 10_000
 
@@ -100,35 +91,8 @@ object OpenAiOAuthManager {
     /** Upper bound of successful HTTP status codes (inclusive). */
     private const val HTTP_OK_END = 299
 
-    /**
-     * Generates a fresh PKCE state with cryptographically random values.
-     *
-     * The code verifier is [CODE_VERIFIER_BYTE_LENGTH] random bytes
-     * encoded as base64url without padding. The code challenge is the
-     * SHA-256 digest of the verifier, also base64url-encoded without
-     * padding. The state nonce is [STATE_NONCE_BYTE_LENGTH] random bytes
-     * encoded as base64url.
-     *
-     * @return A new [PkceState] ready for use in [buildAuthorizeUrl].
-     */
-    fun generatePkceState(): PkceState {
-        val verifierBytes = ByteArray(CODE_VERIFIER_BYTE_LENGTH)
-        SecureRandom().nextBytes(verifierBytes)
-        val codeVerifier = base64UrlEncode(verifierBytes)
-
-        val digest = MessageDigest.getInstance("SHA-256").digest(codeVerifier.toByteArray())
-        val codeChallenge = base64UrlEncode(digest)
-
-        val stateBytes = ByteArray(STATE_NONCE_BYTE_LENGTH)
-        SecureRandom().nextBytes(stateBytes)
-        val state = base64UrlEncode(stateBytes)
-
-        return PkceState(
-            codeVerifier = codeVerifier,
-            codeChallenge = codeChallenge,
-            state = state,
-        )
-    }
+    /** Generates a fresh PKCE verifier, challenge, and CSRF state nonce. */
+    fun generatePkceState(): PkceState = PkceState.generate()
 
     /**
      * Builds the full OpenAI authorization URL with all required parameters.
@@ -251,17 +215,6 @@ object OpenAiOAuthManager {
                 conn.disconnect()
             }
         }
-
-    /**
-     * Encodes raw bytes as a base64url string without padding.
-     *
-     * Uses [java.util.Base64] (not `android.util.Base64`) for JVM unit
-     * test compatibility.
-     *
-     * @param bytes The raw byte array to encode.
-     * @return Base64url-encoded string without trailing `=` padding.
-     */
-    private fun base64UrlEncode(bytes: ByteArray): String = Base64.getUrlEncoder().withoutPadding().encodeToString(bytes)
 
     /**
      * Percent-encodes a string per RFC 3986.

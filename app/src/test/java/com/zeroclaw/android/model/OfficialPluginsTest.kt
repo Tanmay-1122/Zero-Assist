@@ -9,8 +9,8 @@ import org.junit.jupiter.api.Test
 @DisplayName("OfficialPlugins")
 class OfficialPluginsTest {
     @Test
-    fun `ALL contains exactly 10 official plugin IDs`() {
-        assertEquals(10, OfficialPlugins.ALL.size)
+    fun `ALL contains exactly 13 official plugin IDs`() {
+        assertEquals(13, OfficialPlugins.ALL.size)
     }
 
     @Test
@@ -44,6 +44,12 @@ class OfficialPluginsTest {
                 OfficialPlugins.COMPOSIO,
                 OfficialPlugins.SHARED_FOLDER,
                 OfficialPlugins.WORKFLOW_FOLDER,
+                OfficialPlugins.LINUX_SANDBOX,
+                OfficialPlugins.GOOGLE_WORKSPACE,
+                OfficialPlugins.TERMUX,
+                OfficialPlugins.PROOT_BROWSER,
+                OfficialPlugins.ACCOUNT_SANDBOX,
+                OfficialPlugins.LINUX_DESKTOP,
             )
         for (id in expectedIds) {
             assertTrue(id in OfficialPlugins.ALL, "Expected $id in ALL set")
@@ -53,7 +59,7 @@ class OfficialPluginsTest {
 
     @Test
     fun `ALL set size matches sync mapping count`() {
-        val syncMappingCount = 7
+        val syncMappingCount = 13
         assertEquals(syncMappingCount, OfficialPlugins.ALL.size)
     }
 }

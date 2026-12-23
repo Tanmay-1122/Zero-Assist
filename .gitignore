@@ -48,6 +48,14 @@ app/src/main/jniLibs/armeabi-v7a/libzeroclaw.so
 docs/
 doc/plans/
 
+# Rendered assistant screens linked from the public guides
+!/docs/
+/docs/*
+!/docs/screenshots/
+/docs/screenshots/*
+!/docs/screenshots/voice-assistant.png
+!/docs/screenshots/voice-states.png
+
 # Hook scripts (local machine paths)
 scripts/hooks/
 

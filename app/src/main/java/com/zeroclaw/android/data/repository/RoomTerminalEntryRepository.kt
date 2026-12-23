@@ -12,6 +12,8 @@ import com.zeroclaw.android.data.local.entity.toModel
 import com.zeroclaw.android.model.TerminalEntry
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.flow.Flow
+import kotlinx.coroutines.flow.emitAll
+import kotlinx.coroutines.flow.flow
 import kotlinx.coroutines.flow.map
 import kotlinx.coroutines.launch
 import kotlinx.serialization.encodeToString
@@ -39,10 +41,20 @@ class RoomTerminalEntryRepository(
             entities.map { it.toModel() }
         }
 
+    override fun observeEntries(conversationId: String): Flow<List<TerminalEntry>> =
+        flow {
+            dao.claimLegacyEntries(conversationId)
+            emitAll(
+                dao.observeRecentForConversation(conversationId, boundedScrollbackLimit)
+                    .map { entities -> entities.map { it.toModel() } },
+            )
+        }
+
     override suspend fun append(
         content: String,
         entryType: String,
         imageUris: List<String>,
+        conversationId: String?,
     ): TerminalEntry {
         val now = System.currentTimeMillis()
         val urisJson = if (imageUris.isEmpty()) "[]" else Json.encodeToString(imageUris)
@@ -52,6 +64,7 @@ class RoomTerminalEntryRepository(
                 entryType = entryType,
                 timestamp = now,
                 imageUris = urisJson,
+                conversationId = conversationId,
             )
         val generatedId = dao.insert(entity)
         return TerminalEntry(
@@ -60,6 +73,7 @@ class RoomTerminalEntryRepository(
             entryType = entryType,
             timestamp = now,
             imageUris = imageUris,
+            conversationId = conversationId,
         )
     }
 
@@ -67,6 +81,14 @@ class RoomTerminalEntryRepository(
         ioScope.launch {
             dao.deleteAll()
         }
+    }
+
+    override suspend fun clearConversation(conversationId: String) {
+        dao.deleteForConversation(conversationId)
+    }
+
+    override suspend fun clearConversationEntries(conversationId: String) {
+        dao.deleteForConversation(conversationId)
     }
 
     companion object {

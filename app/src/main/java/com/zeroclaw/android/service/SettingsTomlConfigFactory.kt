@@ -51,7 +51,6 @@ object SettingsTomlConfigFactory {
             gatewayPort = settings.port,
             gatewayRequirePairing = settings.gatewayRequirePairing,
             gatewayAllowPublicBind = settings.gatewayAllowPublicBind,
-            gatewayWebDistDir = settings.gatewayWebDistDir,
             gatewayPairedTokens = splitCsv(settings.gatewayPairedTokens),
             gatewayPairRateLimit = settings.gatewayPairRateLimit,
             gatewayWebhookRateLimit = settings.gatewayWebhookRateLimit,
@@ -69,8 +68,9 @@ object SettingsTomlConfigFactory {
             memoryEmbeddingModel = settings.memoryEmbeddingModel,
             memoryVectorWeight = settings.memoryVectorWeight,
             memoryKeywordWeight = settings.memoryKeywordWeight,
-            composioEnabled = settings.composioEnabled,
-            composioApiKey = settings.composioApiKey,
+            // Android owns Connect OAuth. Never expose a token or fall back to an old project key.
+            composioEnabled = settings.composioEnabled && !settings.composioAccountSelected,
+            composioApiKey = if (settings.composioAccountSelected) "" else settings.composioApiKey,
             composioEntityId = settings.composioEntityId,
             mcpEnabled = settings.mcpEnabled,
             mcpDeferredLoading = false, // Force false until deferred loading is fully working

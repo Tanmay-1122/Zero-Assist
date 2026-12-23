@@ -165,6 +165,7 @@ class ToolsBrowserViewModel(
                 ComposioReadiness.from(
                     enabled = settings.composioEnabled,
                     apiKey = settings.composioApiKey,
+                    accountSelected = settings.composioAccountSelected,
                 )
             val tools =
                 toolsBridge

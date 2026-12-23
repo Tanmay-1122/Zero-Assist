@@ -71,7 +71,7 @@ fun ToolsTab(
     Column(modifier = modifier.fillMaxSize()) {
         Text(
             text =
-                "Active tools are available across connected channels. " +
+                "Active tools are available to your assistant. " +
                     "Inactive tools show the setting or runtime requirement blocking them.",
             style = MaterialTheme.typography.bodySmall,
             color = MaterialTheme.colorScheme.onSurfaceVariant,

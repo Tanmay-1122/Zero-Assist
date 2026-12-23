@@ -38,6 +38,18 @@ sealed interface SpeechSynthesisResult {
 interface LocalSpeechRecognizer {
     val status: StateFlow<LocalSpeechEngineStatus>
 
+    /** True when the recognizer itself suspends wake listening for its entire microphone session. */
+    val coordinatesWakeMicrophone: Boolean get() = false
+
+    /**
+     * Latest normalized microphone loudness (0f..1f) while this recognizer is listening.
+     *
+     * Kept separate from [listen] events so high-frequency RMS updates never displace
+     * transcript or error events.
+     */
+    val soundLevel: StateFlow<Float>
+        get() = SILENT_SPEECH_SOUND_LEVEL
+
     fun listen(): Flow<SpeechRecognitionEvent>
 
     fun listen(trace: VoiceTurnTrace): Flow<SpeechRecognitionEvent> = listen()
@@ -53,6 +65,9 @@ interface LocalSpeechRecognizer {
 
     fun stop()
 }
+
+/** Shared silent level for recognizers that do not report microphone loudness. */
+private val SILENT_SPEECH_SOUND_LEVEL: StateFlow<Float> = MutableStateFlow(0f)
 
 /** Default strict recognizer used until a real on-phone STT runtime is available. */
 class MissingLocalSpeechRecognizer(

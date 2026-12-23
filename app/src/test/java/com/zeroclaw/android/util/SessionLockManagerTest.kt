@@ -82,6 +82,20 @@ class SessionLockManagerTest {
         }
 
     @Test
+    fun `a background overlay honors immediate lock without waiting for another activity`() =
+        runTest {
+            val (manager, _) = createManager(AppSettings(lockEnabled = true, lockTimeoutMinutes = 0, pinHash = "hash"))
+            manager.unlock()
+            assertFalse(manager.requiresUnlock)
+            manager.onStop(owner)
+            assertTrue(manager.requiresUnlock)
+            manager.onStart(owner)
+            assertTrue(manager.requiresUnlock)
+            manager.unlock()
+            assertFalse(manager.requiresUnlock)
+        }
+
+    @Test
     @DisplayName("onStart does not lock when returning quickly")
     fun `onStart does not lock when returning quickly`() =
         runTest {

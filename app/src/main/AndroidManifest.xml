@@ -3,6 +3,13 @@
     xmlns:tools="http://schemas.android.com/tools">
 
     <queries>
+        <!-- Android 11+ package visibility for manual dictation and local voice playback. -->
+        <intent>
+            <action android:name="android.speech.RecognitionService" />
+        </intent>
+        <intent>
+            <action android:name="android.intent.action.TTS_SERVICE" />
+        </intent>
         <intent>
             <action android:name="android.intent.action.MAIN" />
             <category android:name="android.intent.category.LAUNCHER" />
@@ -40,10 +47,11 @@
     <uses-permission android:name="android.permission.ACCESS_WIFI_STATE" />
     <uses-permission android:name="android.permission.CAMERA" />
     <uses-permission android:name="android.permission.RECORD_AUDIO" />
+    <!-- Optional, user-granted special access for the verified wake panel over other apps. -->
+    <uses-permission android:name="android.permission.SYSTEM_ALERT_WINDOW" />
     <uses-permission android:name="android.permission.READ_CONTACTS" />
     <uses-permission android:name="android.permission.CALL_PHONE" />
     <uses-permission android:name="android.permission.SEND_SMS" />
-    <uses-permission android:name="android.permission.SYSTEM_ALERT_WINDOW" />
     <uses-permission android:name="com.termux.permission.RUN_COMMAND" />
     <uses-permission
         android:name="android.permission.BLUETOOTH"
@@ -86,7 +94,14 @@
         <provider
             android:name="androidx.startup.InitializationProvider"
             android:authorities="${applicationId}.androidx-startup"
-            tools:node="remove" />
+            android:exported="false"
+            tools:node="merge">
+            <!-- ProcessLifecycleOwner drives wake-up and the session lock. Only
+                 WorkManager is initialized manually by ZeroClawApplication. -->
+            <meta-data
+                android:name="androidx.work.WorkManagerInitializer"
+                tools:node="remove" />
+        </provider>
 
         <activity
             android:name=".MainActivity"
@@ -107,9 +122,8 @@
             android:excludeFromRecents="true"
             android:enableOnBackInvokedCallback="true"
             android:launchMode="singleTop"
-            android:noHistory="true"
             android:taskAffinity="com.zeroclaw.android.assistant"
-            android:windowSoftInputMode="adjustNothing"
+            android:windowSoftInputMode="adjustResize"
             android:theme="@style/Theme.ZeroAssist.Assistant">
             <intent-filter>
                 <action android:name="android.intent.action.ASSIST" />
@@ -130,11 +144,7 @@
         <service
             android:name=".service.VoiceWakeupForegroundService"
             android:exported="false"
-            android:foregroundServiceType="microphone|specialUse">
-            <property
-                android:name="android.app.PROPERTY_SPECIAL_USE_FGS_SUBTYPE"
-                android:value="Local wake-word readiness guard for on-device assistant activation" />
-        </service>
+            android:foregroundServiceType="microphone" />
 
         <service
             android:name=".service.DaemonTileService"
@@ -152,6 +162,26 @@
             android:name=".service.ModelDownloadForegroundService"
             android:exported="false"
             android:foregroundServiceType="dataSync" />
+
+        <!-- Account sandbox: persistent browser session guard notification -->
+        <service
+            android:name=".service.sandbox.AccountSandboxForegroundService"
+            android:exported="false"
+            android:foregroundServiceType="specialUse">
+            <property
+                android:name="android.app.PROPERTY_SPECIAL_USE_FGS_SUBTYPE"
+                android:value="Keeps the user-visible logged-in account browser session alive on the virtual display" />
+        </service>
+
+        <!-- Linux desktop: persistent XFCE session guard notification -->
+        <service
+            android:name=".service.sandbox.LinuxDesktopForegroundService"
+            android:exported="false"
+            android:foregroundServiceType="specialUse">
+            <property
+                android:name="android.app.PROPERTY_SPECIAL_USE_FGS_SUBTYPE"
+                android:value="Keeps the user-visible XFCE Linux desktop session alive on the virtual display" />
+        </service>
 
         <receiver
             android:name=".service.BootReceiver"
@@ -172,6 +202,32 @@
             </intent-filter>
         </receiver>
 
+        <receiver
+            android:name=".service.routine.RoutineRescheduleReceiver"
+            android:enabled="true"
+            android:exported="false">
+            <intent-filter>
+                <action android:name="android.intent.action.BOOT_COMPLETED" />
+                <action android:name="android.intent.action.TIMEZONE_CHANGED" />
+                <action android:name="android.intent.action.TIME_SET" />
+            </intent-filter>
+        </receiver>
+
+        <receiver
+            android:name=".service.routine.RoutinePowerReceiver"
+            android:enabled="true"
+            android:exported="false">
+            <intent-filter>
+                <action android:name="android.intent.action.ACTION_POWER_CONNECTED" />
+                <action android:name="android.intent.action.ACTION_POWER_DISCONNECTED" />
+            </intent-filter>
+        </receiver>
+
+        <receiver
+            android:name=".service.routine.RoutineNotificationActionReceiver"
+            android:enabled="true"
+            android:exported="false" />
+
         <service
             android:name=".service.devicecontrol.DeviceControlAccessibilityService"
             android:exported="true"
@@ -183,10 +239,5 @@
                 android:name="android.accessibilityservice"
                 android:resource="@xml/device_control_accessibility_service" />
         </service>
-
-        <!-- Full-screen status overlay shown while device control is active. -->
-        <service
-            android:name=".service.devicecontrol.DeviceControlOverlayService"
-            android:exported="false" />
     </application>
 </manifest>
